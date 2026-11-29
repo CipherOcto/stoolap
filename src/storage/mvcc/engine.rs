@@ -3589,6 +3589,20 @@ pub enum ApplyMode {
 /// the same types, in any order. Any other difference is a drift.
 ///
 /// See RFC-0978 §The requirements, R8.
+/// What a snapshot installation did.
+///
+/// See RFC-0978 §The requirements, R13.
+#[derive(Clone, Debug, Default)]
+pub struct SnapshotInstall {
+    /// The cut the reader now holds: the writer's LSN at the snapshot. This
+    /// is the watermark the reader advertises afterwards.
+    pub cut: u64,
+    /// The tables the set installed.
+    pub tables: Vec<String>,
+    /// The rows installed.
+    pub rows: u64,
+}
+
 fn schemas_match(reader: &Schema, incoming: &Schema) -> bool {
     if reader.column_count() != incoming.column_count() {
         return false;
@@ -3953,6 +3967,104 @@ impl MVCCEngine {
         let (entries, gaps) = pm.read_entries_with_gaps(from_lsn, to_lsn)?;
         let encoded = entries.into_iter().map(|entry| entry.encode()).collect();
         Ok((encoded, gaps))
+    }
+
+    /// Install a snapshot set into this live reader.
+    ///
+    /// Every table in the set shares **one cut**, and that cut is what the
+    /// reader advertises afterwards — never the writer's current LSN. A
+    /// segment whose own cut is not the set's cut is refused: the tables
+    /// would not share one cut, and a reader that holds two cuts does not
+    /// hold the writer's state at any of them.
+    ///
+    /// The rows are installed exactly as the apply installs them, so that a
+    /// segment and a log range cannot disagree about a row's identity.
+    ///
+    /// See RFC-0978 §The requirements, R13.
+    pub fn install_snapshot_set(
+        &self,
+        segments: &[(String, std::path::PathBuf)],
+        cut: u64,
+        writer_epoch: u64,
+    ) -> Result<SnapshotInstall> {
+        if !self.is_open() {
+            return Err(Error::EngineNotOpen);
+        }
+        if segments.is_empty() {
+            return Err(Error::internal(
+                "install_snapshot_set: no segments to install",
+            ));
+        }
+
+        let mut install = SnapshotInstall {
+            cut,
+            tables: Vec::new(),
+            rows: 0,
+        };
+
+        for (table_name, path) in segments {
+            let mut reader = crate::storage::mvcc::snapshot::SnapshotReader::open(path)?;
+
+            // One cut for the whole set.
+            let segment_cut = reader.source_lsn();
+            if segment_cut != cut {
+                return Err(Error::WalEntrySchemaDrift {
+                    table: table_name.clone(),
+                    detail: format!(
+                        "the segment's cut is {segment_cut} and the set's cut is {cut}; \
+                         the tables of one snapshot set share one cut"
+                    ),
+                });
+            }
+
+            let schema = reader.schema().clone();
+            let table_name_lower = table_name.to_lowercase();
+
+            // The reader's own table is not replaced by the segment's.
+            let existing = self.schemas.read().unwrap().get(&table_name_lower).cloned();
+            match existing {
+                Some(reader_schema) => {
+                    if !schemas_match(&reader_schema, &schema) {
+                        return Err(Error::WalEntrySchemaDrift {
+                            table: table_name.clone(),
+                            detail: "the segment's schema does not match the reader's".to_string(),
+                        });
+                    }
+                }
+                None => {
+                    self.create_table(schema)?;
+                }
+            }
+
+            let store = self.get_version_store(&table_name_lower)?;
+            let mut rows = 0u64;
+            reader.for_each(|row_id, version| {
+                // The row's own key when it has one, and the cut otherwise:
+                // a snapshot of a reader that stamped its rows keeps their
+                // keys, and a snapshot of one that did not falls back to the
+                // cut the whole set shares.
+                let key = if version.ordering_key != 0 {
+                    version.ordering_key
+                } else {
+                    cut
+                };
+                store.install_replicated_version(row_id, version, writer_epoch, key);
+                rows += 1;
+                true
+            })?;
+            install.rows += rows;
+            install.tables.push(table_name.clone());
+        }
+
+        // The reader's watermark is the cut — never the writer's current LSN.
+        // The gap between the cut and the writer's current LSN is
+        // re-requestable.
+        self.applied_keys
+            .lock()
+            .unwrap()
+            .install_cut(writer_epoch, cut);
+
+        Ok(install)
     }
 
     /// Create a per-table snapshot. Mirrors `create_snapshot` for one table.
@@ -5590,6 +5702,87 @@ mod tests {
         assert_eq!(engine.applied_writer_key(7), 1);
         assert!(!engine.holds_writer_state(7));
         assert_eq!(engine.missing_writer_keys(7), vec![2]);
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A snapshot file with a chosen cut and one row.
+    fn snapshot_file(path: &std::path::Path, cut: u64, name: &str) {
+        use crate::storage::mvcc::snapshot::SnapshotWriter;
+
+        let schema = SchemaBuilder::new("users")
+            .column("id", DataType::Integer, false, true)
+            .column("name", DataType::Text, true, false)
+            .build();
+
+        let mut writer = SnapshotWriter::with_source_lsn(path, cut).unwrap();
+        writer.write_schema(&schema).unwrap();
+        let version = RowVersion::new(
+            1,
+            Row::from_values(vec![Value::integer(1), Value::text(name)]),
+        );
+        writer.append_row(1, &version).unwrap();
+        writer.finalize().unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_install_sets_the_watermark_to_the_cut() {
+        // The reader advertises the cut, never the writer's current LSN, and
+        // the gap between the cut and the writer's current LSN stays
+        // re-requestable.
+        //
+        // See RFC-0978 §The requirements, R13.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.bin");
+        snapshot_file(&path, 1000, "a");
+
+        let engine = MVCCEngine::in_memory();
+        engine.open_engine().unwrap();
+
+        let install = engine
+            .install_snapshot_set(&[("users".to_string(), path)], 1000, 7)
+            .expect("the snapshot must install");
+
+        assert_eq!(install.cut, 1000);
+        assert_eq!(install.rows, 1);
+        assert_eq!(install.tables, vec!["users".to_string()]);
+
+        // The reader holds the writer's state at the cut, and no further.
+        assert_eq!(engine.applied_writer_key(7), 1000);
+        assert!(engine.holds_writer_state(7));
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_snapshot_set_with_two_cuts_is_refused() {
+        // The tables of one snapshot set share one cut. A reader that holds
+        // two cuts does not hold the writer's state at any of them.
+        //
+        // See RFC-0978 §The requirements, R13.
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.bin");
+        let second = dir.path().join("second.bin");
+        snapshot_file(&first, 1000, "a");
+        snapshot_file(&second, 2000, "b");
+
+        let engine = MVCCEngine::in_memory();
+        engine.open_engine().unwrap();
+
+        let err = engine
+            .install_snapshot_set(
+                &[("users".to_string(), first), ("other".to_string(), second)],
+                1000,
+                7,
+            )
+            .expect_err("a set whose segments disagree about the cut must be refused");
+        match err {
+            Error::WalEntrySchemaDrift { table, detail } => {
+                assert_eq!(table, "other");
+                assert!(detail.contains("one cut"), "got: {detail}");
+            }
+            other => panic!("expected a drift, got {other:?}"),
+        }
 
         engine.close_engine().unwrap();
     }
