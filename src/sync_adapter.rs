@@ -42,7 +42,7 @@ use parking_lot::Mutex;
 
 use octo_sync::adapter::{DatabaseSyncAdapter, SnapshotSegment as AdapterSegment};
 use octo_sync::error::SyncError;
-use octo_sync::types::{Lsn, MissionId, NodeId, SegmentIndex, TableId};
+use octo_sync::types::{Lsn, MissionId, NodeId, SegmentIndex, TableId, WalGap, WalRange};
 
 use crate::storage::mvcc::engine::{ApplyWalEntryError, MVCCEngine};
 
@@ -185,12 +185,78 @@ fn map_apply_error(err: ApplyWalEntryError) -> SyncError {
         // The bytes failed to validate. RFC-0862 §Error Handling maps this to
         // the AEAD-shaped failure at the envelope layer.
         ApplyWalEntryError::Decode(_) => SyncError::DecryptionFailed,
-        ApplyWalEntryError::Apply(cause) => {
-            // The cause is named in the message, so the reason the apply was
-            // refused survives the trip even though the code cannot yet be
-            // exact.
-            SyncError::BackendNotReady(format!("WAL apply refused: {cause}"))
+        ApplyWalEntryError::Apply(cause) => map_apply_cause(cause),
+    }
+}
+
+/// Map one substrate refusal onto the wire code that names it.
+///
+/// RFC-0862 §Error Handling names the code for each refusal, and RFC-0862
+/// v1.4.0 gave the two that this tree's own refusals produce a
+/// `SyncError` of their own. Before that, every refusal was reported as
+/// "the backend is not ready", which is the wire code for *slow down and
+/// retry* — and a refusal that will never resolve does not resolve by
+/// retrying.
+///
+/// The mapping is exact: a refusal that has a code gets that code, and a
+/// refusal that does not gets the code for "the engine rejected the
+/// applied entry", which is the one whose own description covers a
+/// rejection ("schema mismatch, corruption, etc.").
+fn map_apply_cause(cause: crate::core::Error) -> SyncError {
+    use crate::core::Error;
+
+    match cause {
+        // The reader's schema does not match the entry's.
+        Error::WalEntrySchemaDrift { table, detail } => SyncError::SchemaDrift {
+            table,
+            reason: detail,
+        },
+        // The entry is in memory but neither durable nor readable by
+        // `read_wal_range`.
+        Error::WalAppendFailed(reason) => SyncError::WalAppendFail { reason },
+        // The entry's ordering key is not above the applied watermark.
+        Error::WalEntryLsnRegression { expected, actual } => {
+            SyncError::LsnRegression { expected, actual }
         }
+        // The bytes are corrupt: the engine rejected the entry.
+        Error::WalEntryDecode { table, detail } => SyncError::WalAppendFail {
+            reason: format!("the entry for table '{table}' did not decode: {detail}"),
+        },
+        Error::WalEntryIntegrity(reason) => SyncError::WalAppendFail { reason },
+        // The engine refused the entry: the key conflicts, the name is not
+        // an identifier, the operation is destructive, or the row is the
+        // reader's own.
+        Error::WalEntryKeyConflict { table, detail } => SyncError::WalAppendFail {
+            reason: format!(
+                "the entry for table '{table}' conflicts with an existing row: {detail}"
+            ),
+        },
+        Error::WalEntryInvalidIdentifier { name, reason } => SyncError::WalAppendFail {
+            reason: format!("the entry names '{name}', which is not a valid identifier: {reason}"),
+        },
+        Error::WalEntryDestructiveRefused {
+            table,
+            operation,
+            detail,
+        } => SyncError::WalAppendFail {
+            reason: format!(
+                "the entry for table '{table}' asks for '{operation}', which is refused: {detail}"
+            ),
+        },
+        // The engine's state is not a refusal: the database is not ready to
+        // take the entry, and the wire code for that is the backpressure one
+        // — the peer retries, and the retry can succeed once the engine is
+        // open again.
+        Error::EngineNotOpen => SyncError::BackendNotReady("the engine is not open".to_string()),
+        Error::EngineAlreadyOpen => {
+            SyncError::BackendNotReady("the engine is already open".to_string())
+        }
+        // Anything else is the engine's own refusal, and it is reported with
+        // its reason rather than flattened into a code that means something
+        // else.
+        other => SyncError::WalAppendFail {
+            reason: format!("the engine refused the entry: {other}"),
+        },
     }
 }
 
@@ -255,6 +321,33 @@ impl DatabaseSyncAdapter for StoolapAdapter {
             .lock()
             .read_wal_range(from_lsn, to_lsn)
             .map_err(|e| SyncError::BackendNotReady(format!("read_wal_range failed: {}", e)))
+    }
+
+    fn read_wal_range_with_gaps(&self, from_lsn: Lsn, to_lsn: Lsn) -> Result<WalRange, SyncError> {
+        if from_lsn > to_lsn {
+            return Err(SyncError::InvalidLsnRange {
+                from: from_lsn,
+                to: to_lsn,
+            });
+        }
+        let (entries, gaps) = self
+            .engine
+            .lock()
+            .read_wal_range_with_gaps(from_lsn, to_lsn)
+            .map_err(|e| {
+                SyncError::BackendNotReady(format!("read_wal_range_with_gaps failed: {}", e))
+            })?;
+        Ok(WalRange {
+            entries,
+            gaps: gaps
+                .into_iter()
+                .map(|gap| WalGap {
+                    from_lsn: gap.from_lsn,
+                    to_lsn: gap.to_lsn,
+                    reason: gap.reason,
+                })
+                .collect(),
+        })
     }
 
     fn current_lsn(&self) -> Result<Lsn, SyncError> {
@@ -645,6 +738,93 @@ mod tests {
         bad_bytes[4] = 99; // wrong version
         let err = adapter.apply_wal_entry(&bad_bytes).unwrap_err();
         assert!(matches!(err, SyncError::DecryptionFailed), "got: {:?}", err);
+    }
+
+    #[test]
+    fn a_schema_drift_reaches_its_own_wire_code() {
+        // A refusal that has a wire code gets that code. The drift used to
+        // be reported as "the backend is not ready", which is the code for
+        // *slow down and retry* — and a drift does not resolve by retrying.
+        //
+        // See RFC-0862 §Error Handling.
+        let drift = crate::core::Error::WalEntrySchemaDrift {
+            table: "users".to_string(),
+            detail: "the reader has no such table".to_string(),
+        };
+        let mapped = map_apply_cause(drift);
+        match mapped {
+            SyncError::SchemaDrift { table, reason } => {
+                assert_eq!(table, "users");
+                assert!(reason.contains("no such table"), "got: {reason}");
+            }
+            other => panic!("expected a schema drift, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_wal_append_failure_reaches_its_own_wire_code() {
+        let failure = crate::core::Error::WalAppendFailed("the log is full".to_string());
+        let mapped = map_apply_cause(failure);
+        match mapped {
+            SyncError::WalAppendFail { reason } => {
+                assert!(reason.contains("log is full"), "got: {reason}")
+            }
+            other => panic!("expected a WAL append failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_regression_reaches_the_lsn_regression_code() {
+        let regression = crate::core::Error::WalEntryLsnRegression {
+            expected: 10,
+            actual: 4,
+        };
+        let mapped = map_apply_cause(regression);
+        match mapped {
+            SyncError::LsnRegression { expected, actual } => {
+                assert_eq!(expected, 10);
+                assert_eq!(actual, 4);
+            }
+            other => panic!("expected an LSN regression, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_range_read_carries_the_holes() {
+        // The serving side's half of the contract: the entries and the holes
+        // travel together.
+        //
+        // See RFC-0978 §The requirements, R10.
+        use crate::storage::config::Config;
+        use std::env;
+
+        let tmp = env::temp_dir().join(format!("stoolap_sync_gaps_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("test.db");
+
+        let config = Config::with_path(db_path.to_string_lossy().into_owned());
+        let engine = MVCCEngine::new(config);
+        engine.open_engine().unwrap();
+        let engine = Arc::new(engine);
+        let adapter = StoolapAdapter::new(Arc::clone(&engine), mission_id(), node_id());
+
+        // A range the log does not reach: the tail is a gap, not a silent
+        // short read.
+        let range = adapter.read_wal_range_with_gaps(1, 50).unwrap();
+        assert!(range.entries.is_empty());
+        assert_eq!(range.gaps.len(), 1);
+        assert_eq!(range.gaps[0].from_lsn, 1);
+        assert_eq!(range.gaps[0].to_lsn, Some(50));
+        assert!(!range.is_contiguous());
+
+        // An invalid range is refused, exactly as the plain read refuses it.
+        assert!(matches!(
+            adapter.read_wal_range_with_gaps(3, 2),
+            Err(SyncError::InvalidLsnRange { from: 3, to: 2 })
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
