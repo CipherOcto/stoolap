@@ -1,0 +1,300 @@
+// Copyright 2025 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! What the reader has applied, per writer.
+//!
+//! The replicated apply needs to say three things about the writer's order:
+//! how far it has got, whether the next entry continues that run, and what it
+//! is missing. A single number cannot say all three — a watermark that steps
+//! over a hole claims a completeness the reader does not have, and a reader
+//! that cannot name the hole cannot ask for it again.
+//!
+//! The keys are tracked per writer **epoch**, because a writer rotation
+//! resets the number space: the next writer starts again at one, and the
+//! reader must not read that as a regression.
+//!
+//! **The run opens at a base.** A reader does not start at the writer's first
+//! entry: it may have been given a snapshot at the writer's cut, and it then
+//! applies what follows. So contiguity is relative to a base — the cut a
+//! snapshot installed, or the first entry the reader applied for that epoch.
+//! The base is the reader's honest statement of where its run begins; a gap is
+//! a hole *inside* the run, never a hole the reader was never meant to have.
+//!
+//! See RFC-0978 §The requirements, R3, R10, R14 and R19.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+/// What the arrival of a writer key means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyOutcome {
+    /// The key continues the applied run, so the watermark advances.
+    Applied,
+    /// The key is at or below the watermark and was already applied: a
+    /// replay, and a no-op.
+    Replay,
+    /// The key is above the watermark and is not contiguous with it: a hole
+    /// is recorded and the watermark does not move.
+    Gap,
+}
+
+/// The writer keys a reader has applied, per writer epoch.
+#[derive(Clone, Debug, Default)]
+pub struct AppliedKeys {
+    /// The key the applied run opens at, per writer epoch. This is the
+    /// snapshot cut, or the first entry the reader applied for that epoch.
+    base: BTreeMap<u64, u64>,
+    /// The last **contiguous** writer key applied, per writer epoch. This is
+    /// the reader's watermark for that writer: the state it can honestly
+    /// claim to hold.
+    contiguous: BTreeMap<u64, u64>,
+    /// The highest writer key applied, per writer epoch.
+    highest: BTreeMap<u64, u64>,
+    /// The keys below the next one that have **not** been applied, per writer
+    /// epoch. A non-empty set means the reader does **not** hold the writer's
+    /// state at its watermark.
+    missing: BTreeMap<u64, BTreeSet<u64>>,
+}
+
+impl AppliedKeys {
+    /// Record the arrival of the writer key `(epoch, lsn)`.
+    ///
+    /// The outcome says what the arrival means for the reader's claim: it
+    /// continues the run, it is a replay, or it left a hole.
+    pub fn observe(&mut self, epoch: u64, lsn: u64) -> KeyOutcome {
+        // The first key this reader applies for this writer opens the run.
+        // Everything after it is measured against that base.
+        if !self.base.contains_key(&epoch) {
+            self.base.insert(epoch, lsn);
+            self.contiguous.insert(epoch, lsn);
+            self.highest.insert(epoch, lsn);
+            return KeyOutcome::Applied;
+        }
+
+        let contiguous = self.contiguous.get(&epoch).copied().unwrap_or(0);
+        let highest = self.highest.get(&epoch).copied().unwrap_or(0);
+
+        if lsn <= contiguous {
+            // At or below the watermark: already applied. A replay.
+            return KeyOutcome::Replay;
+        }
+
+        // Was this key one of the holes? If so, the hole closes and the run
+        // may extend over it.
+        let was_missing = self
+            .missing
+            .get(&epoch)
+            .map(|m| m.contains(&lsn))
+            .unwrap_or(false);
+
+        if lsn == contiguous + 1 || was_missing {
+            // The hole this key filled is closed.
+            if let Some(missing) = self.missing.get_mut(&epoch) {
+                missing.remove(&lsn);
+            }
+            if lsn > highest {
+                self.highest.insert(epoch, lsn);
+            }
+            self.advance(epoch);
+            return KeyOutcome::Applied;
+        }
+
+        // A jump: everything between the watermark's next and this key is
+        // missing. The watermark does not move over the hole.
+        let next = contiguous + 1;
+        let missing = self.missing.entry(epoch).or_default();
+        for key in next..lsn {
+            missing.insert(key);
+        }
+        if lsn > highest {
+            self.highest.insert(epoch, lsn);
+        }
+        KeyOutcome::Gap
+    }
+
+    /// Advance the watermark over the applied run.
+    fn advance(&mut self, epoch: u64) {
+        loop {
+            let contiguous = self.contiguous.get(&epoch).copied().unwrap_or(0);
+            let highest = self.highest.get(&epoch).copied().unwrap_or(0);
+            let next = contiguous + 1;
+            if next > highest {
+                return;
+            }
+            let missing = self.missing.get(&epoch);
+            if missing.map(|m| m.contains(&next)).unwrap_or(false) {
+                return;
+            }
+            self.contiguous.insert(epoch, next);
+        }
+    }
+
+    /// Open the applied run for a writer at a known cut.
+    ///
+    /// A snapshot install uses this: the cut is the writer's LSN at the
+    /// snapshot, and the watermark the reader advertises after the install is
+    /// that cut. The keys below the cut are not missing — the snapshot
+    /// carries them.
+    ///
+    /// See RFC-0978 §The requirements, R13.
+    pub fn install_cut(&mut self, epoch: u64, cut: u64) {
+        self.base.insert(epoch, cut);
+        self.contiguous.insert(epoch, cut);
+        self.highest.insert(epoch, cut);
+        self.missing.entry(epoch).or_default().clear();
+    }
+
+    /// The key the applied run opens at for a writer.
+    pub fn base(&self, epoch: u64) -> Option<u64> {
+        self.base.get(&epoch).copied()
+    }
+
+    /// The reader's watermark for a writer: the last **contiguous** writer key
+    /// applied.
+    ///
+    /// This is the state the reader can honestly claim to hold. It does not
+    /// advance over a hole, so a reader with a hole reports a watermark below
+    /// the hole rather than a state it does not have.
+    pub fn watermark(&self, epoch: u64) -> u64 {
+        self.contiguous.get(&epoch).copied().unwrap_or(0)
+    }
+
+    /// The highest writer key applied, whether or not the run is contiguous.
+    pub fn highest(&self, epoch: u64) -> u64 {
+        self.highest.get(&epoch).copied().unwrap_or(0)
+    }
+
+    /// The keys the reader is missing, below its watermark's next.
+    ///
+    /// These are the entries to ask for again.
+    pub fn missing(&self, epoch: u64) -> Vec<u64> {
+        self.missing
+            .get(&epoch)
+            .map(|m| m.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether the reader holds the writer's state at its watermark.
+    pub fn is_contiguous(&self, epoch: u64) -> bool {
+        self.missing
+            .get(&epoch)
+            .map(|m| m.is_empty())
+            .unwrap_or(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_contiguous_run_advances_the_watermark() {
+        let mut keys = AppliedKeys::default();
+        assert_eq!(keys.observe(1, 1), KeyOutcome::Applied);
+        assert_eq!(keys.observe(1, 2), KeyOutcome::Applied);
+        assert_eq!(keys.observe(1, 3), KeyOutcome::Applied);
+        assert_eq!(keys.watermark(1), 3);
+        assert!(keys.is_contiguous(1));
+        assert!(keys.missing(1).is_empty());
+    }
+
+    #[test]
+    fn a_jump_leaves_a_hole_and_the_watermark_stops_below_it() {
+        let mut keys = AppliedKeys::default();
+        keys.observe(1, 1);
+        assert_eq!(keys.observe(1, 4), KeyOutcome::Gap);
+        // The watermark is at 1, not at 4: the reader does not hold the
+        // writer's state at 4.
+        assert_eq!(keys.watermark(1), 1);
+        assert_eq!(keys.highest(1), 4);
+        assert_eq!(keys.missing(1), vec![2, 3]);
+        assert!(!keys.is_contiguous(1));
+    }
+
+    #[test]
+    fn filling_the_hole_advances_the_watermark_over_the_run() {
+        let mut keys = AppliedKeys::default();
+        keys.observe(1, 1);
+        keys.observe(1, 4);
+        // The missing key arrives.
+        assert_eq!(keys.observe(1, 2), KeyOutcome::Applied);
+        assert_eq!(keys.watermark(1), 2);
+        assert_eq!(keys.missing(1), vec![3]);
+        // And the next one.
+        assert_eq!(keys.observe(1, 3), KeyOutcome::Applied);
+        assert_eq!(keys.watermark(1), 4);
+        assert!(keys.is_contiguous(1));
+        assert!(keys.missing(1).is_empty());
+    }
+
+    #[test]
+    fn a_replay_is_a_no_op() {
+        let mut keys = AppliedKeys::default();
+        keys.observe(1, 1);
+        keys.observe(1, 2);
+        assert_eq!(keys.observe(1, 2), KeyOutcome::Replay);
+        assert_eq!(keys.watermark(1), 2);
+    }
+
+    #[test]
+    fn a_writer_rotation_resets_the_number_space() {
+        let mut keys = AppliedKeys::default();
+        keys.observe(1, 10);
+        assert_eq!(keys.watermark(1), 10);
+        // A new writer, a new epoch, and the number space starts again.
+        assert_eq!(keys.observe(2, 1), KeyOutcome::Applied);
+        assert_eq!(keys.watermark(2), 1);
+        // The old writer's watermark is untouched.
+        assert_eq!(keys.watermark(1), 10);
+    }
+
+    #[test]
+    fn the_run_opens_at_the_first_applied_key() {
+        // A reader that joined the writer's stream partway through does not
+        // hold the keys below its first entry, and must not claim to be
+        // missing them: the run opens there.
+        let mut keys = AppliedKeys::default();
+        assert_eq!(keys.observe(1, 500), KeyOutcome::Applied);
+        assert_eq!(keys.watermark(1), 500);
+        assert_eq!(keys.base(1), Some(500));
+        assert!(keys.missing(1).is_empty());
+        // And the next key continues it.
+        assert_eq!(keys.observe(1, 501), KeyOutcome::Applied);
+        assert_eq!(keys.watermark(1), 501);
+    }
+
+    #[test]
+    fn a_snapshot_cut_is_the_base_of_the_run() {
+        let mut keys = AppliedKeys::default();
+        keys.install_cut(1, 1000);
+        assert_eq!(keys.watermark(1), 1000);
+        assert_eq!(keys.base(1), Some(1000));
+        // The keys below the cut are not missing: the snapshot carries them.
+        assert!(keys.missing(1).is_empty());
+        // The first entry after the cut continues the run.
+        assert_eq!(keys.observe(1, 1001), KeyOutcome::Applied);
+        assert_eq!(keys.watermark(1), 1001);
+    }
+
+    #[test]
+    fn a_hole_below_the_watermark_is_filled_without_a_new_gap() {
+        let mut keys = AppliedKeys::default();
+        keys.observe(1, 1);
+        keys.observe(1, 5);
+        assert_eq!(keys.missing(1), vec![2, 3, 4]);
+        // Key 3 arrives out of order: the hole closes partially.
+        assert_eq!(keys.observe(1, 3), KeyOutcome::Applied);
+        assert_eq!(keys.watermark(1), 1);
+        assert_eq!(keys.missing(1), vec![2, 4]);
+    }
+}

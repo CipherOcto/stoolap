@@ -47,7 +47,7 @@ use crate::storage::mvcc::wal_manager::WALOperationType;
 #[cfg(test)]
 use crate::storage::mvcc::VisibilityChecker;
 use crate::storage::mvcc::{
-    MVCCTable, MvccTransaction, PersistenceManager, PkIndex, RowVersion,
+    AppliedKeys, KeyOutcome, MVCCTable, MvccTransaction, PersistenceManager, PkIndex, RowVersion,
     TransactionEngineOperations, TransactionRegistry, TransactionVersionStore, VersionStore,
     INVALID_TRANSACTION_ID,
 };
@@ -486,6 +486,14 @@ pub struct MVCCEngine {
     /// Snapshot timestamps loaded per table — used to pair HNSW graph files with their
     /// matching data snapshots during WAL replay.
     snapshot_timestamps: RwLock<FxHashMap<String, String>>,
+    /// The writer keys this reader has applied, per writer epoch.
+    ///
+    /// The reader's watermark for a writer is the last **contiguous** writer
+    /// key it applied — not the highest, because a watermark that steps over
+    /// a hole claims a state the reader does not hold.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R14.
+    applied_keys: Mutex<AppliedKeys>,
 }
 
 impl MVCCEngine {
@@ -526,6 +534,7 @@ impl MVCCEngine {
             cleanup_handle: Mutex::new(None),
             fk_reverse_cache: RwLock::new((u64::MAX, StringMap::default())),
             snapshot_timestamps: RwLock::new(FxHashMap::default()),
+            applied_keys: Mutex::new(AppliedKeys::default()),
         }
     }
 
@@ -1223,7 +1232,56 @@ impl MVCCEngine {
             }
         }
 
+        // Record the writer's key — after the apply, not before it.
+        //
+        // The watermark advances only on a success: a reader that advanced it
+        // over a failed entry would advertise a state it does not hold, and
+        // would never ask for that entry again.
+        //
+        // On the recovery path the entry is already in this node's log, so
+        // the record is the whole of the durability question. On the
+        // replicated path the entry is not durable until it is written to
+        // the log, and the caller records it then.
+        //
+        // The reader's watermark is the last **contiguous** writer key
+        // applied, so a hole in the writer's order leaves the watermark below
+        // it. The keys are recorded on the recovery path too, because the
+        // reader's log is where the watermark is persisted — a reader that
+        // restarts rebuilds it from its own log rather than from a side file.
+        //
+        // See RFC-0978 §The requirements, R3, R10 and R14.
+        if mode == ApplyMode::Recovery {
+            self.observe_writer_key(entry.writer_epoch, entry.writer_lsn);
+        }
+
         Ok(())
+    }
+
+    /// Record the writer key the reader has just applied.
+    ///
+    /// The watermark is the last **contiguous** writer key applied, so a hole
+    /// in the writer's order leaves it below the hole: the reader does not
+    /// claim a state it does not hold, and the hole stays re-requestable.
+    fn observe_writer_key(&self, writer_epoch: u64, writer_lsn: u64) {
+        if writer_lsn == 0 {
+            // The entry carries no writer key: it is a statement about this
+            // node's log, not about a writer's order.
+            return;
+        }
+        let outcome = {
+            let mut keys = self.applied_keys.lock().unwrap();
+            keys.observe(writer_epoch, writer_lsn)
+        };
+        if outcome == KeyOutcome::Gap {
+            // The entry itself is fine; the run around it is not. The peer
+            // can see the hole in the keys it receives, and the reader's
+            // watermark stays below it.
+            tracing::warn!(
+                writer_epoch = writer_epoch,
+                writer_lsn = writer_lsn,
+                "the writer's order has a hole here; the reader's watermark does not advance over it"
+            );
+        }
     }
 
     /// Deserialize a schema from binary format (WAL format)
@@ -3579,8 +3637,26 @@ impl MVCCEngine {
             &entry[WAL_HEADER_SIZE as usize..],
         )
         .map_err(|e| ApplyWalEntryError::Decode(format!("WALEntry::decode failed: {e}")))?;
-        self.apply_wal_entry_mode(wal_entry, ApplyMode::Replicated)
-            .map_err(ApplyWalEntryError::Apply)
+        self.apply_wal_entry_mode(wal_entry.clone(), ApplyMode::Replicated)
+            .map_err(ApplyWalEntryError::Apply)?;
+
+        // The watermark advances only when the apply is the whole of the
+        // durability story. With a log enabled, this path does not write the
+        // entry to it — the relay path does that — so the watermark must not
+        // advance over an entry that is not durable.
+        //
+        // See RFC-0978 §The requirements, R10.
+        let durable_here = self
+            .persistence
+            .as_ref()
+            .as_ref()
+            .map(|pm| pm.is_enabled())
+            .unwrap_or(false);
+        if !durable_here {
+            self.observe_writer_key(wal_entry.writer_epoch, wal_entry.writer_lsn);
+        }
+
+        Ok(())
     }
 
     /// Apply a WAL entry and re-enter it into the local WAL (chain relay support).
@@ -3640,6 +3716,9 @@ impl MVCCEngine {
         // Step 2: Re-enter into local WAL (chain relay support)
         // Only if persistence is enabled. This makes the entry visible to
         // read_wal_range() and advances current_lsn().
+        let mut durable = false;
+        // The writer's key, taken before the entry is moved into the append.
+        let (writer_epoch, writer_lsn) = (wal_entry.writer_epoch, wal_entry.writer_lsn);
         if let Some(ref pm) = self.persistence.as_ref().as_ref() {
             if pm.is_enabled() {
                 // Assign a new local LSN and persist to WAL files.
@@ -3654,15 +3733,56 @@ impl MVCCEngine {
                     // The in-memory state already holds the entry, so this
                     // is a partial apply; making the two steps atomic is
                     // tracked as RFC-0978 defect 20.
+                    //
+                    // The writer's key is **not** recorded: the watermark must
+                    // not advance over an entry that is not durable.
                     return Err(ApplyWalEntryError::Apply(Error::WalAppendFailed(format!(
                         "the entry is in memory but neither durable nor readable by \
                              read_wal_range: {e}"
                     ))));
                 }
+                // The entry is durable now. The watermark advances.
+                self.observe_writer_key(writer_epoch, writer_lsn);
+                durable = true;
             }
+        }
+        if !durable {
+            // Nothing durable to wait for: this node keeps no log, so the
+            // in-memory apply is the whole of it.
+            self.observe_writer_key(writer_epoch, writer_lsn);
         }
 
         Ok(())
+    }
+
+    /// The reader's watermark for a writer: the last **contiguous** writer
+    /// key it has applied.
+    ///
+    /// This is the state the reader can honestly claim to hold of that
+    /// writer. It does not advance over a hole, so a reader with a hole
+    /// reports a watermark below the hole rather than a state it does not
+    /// have.
+    ///
+    /// See RFC-0978 §The requirements, R14 and R17.
+    pub fn applied_writer_key(&self, writer_epoch: u64) -> u64 {
+        self.applied_keys.lock().unwrap().watermark(writer_epoch)
+    }
+
+    /// The writer keys the reader is missing, below its watermark's next.
+    ///
+    /// These are the entries to ask for again.
+    ///
+    /// See RFC-0978 §The requirements, R10.
+    pub fn missing_writer_keys(&self, writer_epoch: u64) -> Vec<u64> {
+        self.applied_keys.lock().unwrap().missing(writer_epoch)
+    }
+
+    /// Whether the reader holds the writer's state at its watermark.
+    pub fn holds_writer_state(&self, writer_epoch: u64) -> bool {
+        self.applied_keys
+            .lock()
+            .unwrap()
+            .is_contiguous(writer_epoch)
     }
 
     /// Return the current WAL LSN (highest committed LSN).
@@ -5276,6 +5396,82 @@ mod tests {
             engine.table_exists("users").unwrap(),
             "the reader's table must survive a replicated create-table"
         );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A replicated insert carrying the writer's ordering key.
+    fn keyed_insert_entry(writer_epoch: u64, writer_lsn: u64, row_id: i64) -> WALEntry {
+        let mut entry = insert_entry(
+            "users",
+            row_id,
+            vec![Value::integer(row_id), Value::text("a")],
+        );
+        entry.writer_epoch = writer_epoch;
+        entry.writer_lsn = writer_lsn;
+        entry
+    }
+
+    #[test]
+    fn the_watermark_advances_over_a_contiguous_run() {
+        let engine = engine_with_users();
+
+        for lsn in 1..=3 {
+            let entry = keyed_insert_entry(7, lsn, lsn as i64);
+            engine
+                .apply_wal_entry_bytes(&entry.encode())
+                .expect("the entry must be applied");
+        }
+
+        assert_eq!(engine.applied_writer_key(7), 3);
+        assert!(engine.holds_writer_state(7));
+        assert!(engine.missing_writer_keys(7).is_empty());
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_hole_leaves_the_watermark_below_it() {
+        let engine = engine_with_users();
+
+        let first = keyed_insert_entry(7, 1, 1);
+        engine
+            .apply_wal_entry_bytes(&first.encode())
+            .expect("the first entry must be applied");
+
+        // The writer's second entry never arrives; the third does.
+        let third = keyed_insert_entry(7, 3, 3);
+        engine
+            .apply_wal_entry_bytes(&third.encode())
+            .expect("the third entry must be applied");
+
+        // The watermark sits below the hole: the reader does not hold the
+        // writer's state at 3, and says so.
+        assert_eq!(engine.applied_writer_key(7), 1);
+        assert!(!engine.holds_writer_state(7));
+        assert_eq!(engine.missing_writer_keys(7), vec![2]);
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_failed_apply_does_not_advance_the_watermark() {
+        let engine = MVCCEngine::in_memory();
+        engine.open_engine().unwrap();
+
+        // The reader has no such table: the apply is refused.
+        let mut entry = insert_entry("users", 1, vec![Value::integer(1), Value::text("a")]);
+        entry.writer_epoch = 7;
+        entry.writer_lsn = 1;
+
+        let err = engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect_err("an apply for a table the reader lacks must be refused");
+        assert!(matches!(err, ApplyWalEntryError::Apply(_)));
+
+        // The watermark does not move over a failure: the peer is told the
+        // entry was not applied, and the reader does not claim to hold it.
+        assert_eq!(engine.applied_writer_key(7), 0);
 
         engine.close_engine().unwrap();
     }

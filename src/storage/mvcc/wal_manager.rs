@@ -66,10 +66,29 @@ const CHECKPOINT_MAGIC: u32 = 0x43504F49;
 // └─────────────────────────────────────────────────────────────────┘
 
 /// Current WAL entry format version
-pub const WAL_FORMAT_VERSION: u8 = 2;
+pub const WAL_FORMAT_VERSION: u8 = 3;
 
 /// WAL entry header size in bytes
-pub const WAL_HEADER_SIZE: u16 = 32;
+///
+/// v3 (48 bytes): the v2 header, plus the **writer's ordering key** — the
+/// epoch and the LSN of the writer that produced the entry. The local LSN is
+/// the reader's own number space; the ordering key is the writer's, and a
+/// peer that applies the entry needs the writer's, because a gap or a
+/// regression is a statement about the writer's order.
+///
+/// | Field | Bytes | Meaning |
+/// |---|---|---|
+/// | Magic | 4 | `WAL_ENTRY_MAGIC` |
+/// | Version | 1 | `WAL_FORMAT_VERSION` |
+/// | Flags | 1 | `WalFlags` |
+/// | Header size | 2 | 48 |
+/// | LSN | 8 | the **local** LSN, this node's number space |
+/// | Previous LSN | 8 | the local chain link |
+/// | Entry size | 4 | the size of the data portion |
+/// | Reserved | 4 | |
+/// | Writer epoch | 8 | the writer's epoch, 0 when the entry carries no key |
+/// | Writer LSN | 8 | the writer's LSN, 0 when the entry carries no key |
+pub const WAL_HEADER_SIZE: u16 = 48;
 
 /// Checkpoint format version (v2 = section-based format)
 const CHECKPOINT_FORMAT_VERSION: u8 = 2;
@@ -274,6 +293,13 @@ pub struct WALEntry {
     pub data: Vec<u8>,
     /// Operation timestamp (nanoseconds since epoch)
     pub timestamp: i64,
+    /// The **writer's** epoch: the incarnation of the node that produced this
+    /// entry. 0 means the entry carries no writer key — a marker, or an entry
+    /// this node wrote itself, whose ordering key is its own local LSN.
+    pub writer_epoch: u64,
+    /// The **writer's** LSN: the position of this entry in the writer's
+    /// number space. 0 means the entry carries no writer key.
+    pub writer_lsn: u64,
 }
 
 impl WALEntry {
@@ -300,6 +326,10 @@ impl WALEntry {
             operation,
             data,
             timestamp,
+            // The writer's key is assigned by the WAL manager when the entry
+            // is written, or carried over when the entry arrived from a peer.
+            writer_epoch: 0,
+            writer_lsn: 0,
         }
     }
 
@@ -367,18 +397,20 @@ impl WALEntry {
 
     /// Encode entry to binary format with integrity protection
     ///
-    /// Format V2 (32-byte header with extensibility):
+    /// Format V3 (48-byte header with extensibility):
     /// ┌─────────────────────────────────────────────────────────────────┐
-    /// │ HEADER (32 bytes)                                               │
+    /// │ HEADER (48 bytes)                                               │
     /// ├─────────────────────────────────────────────────────────────────┤
     /// │ Magic          (4 bytes)  0x454C4157 "WALE"                     │
-    /// │ Version        (1 byte)   Format version (currently 2)          │
+    /// │ Version        (1 byte)   Format version (currently 3)          │
     /// │ Flags          (1 byte)   Entry flags                           │
-    /// │ Header Size    (2 bytes)  Total header size (32)                │
-    /// │ LSN            (8 bytes)  Log sequence number                   │
+    /// │ Header Size    (2 bytes)  Total header size (48)                │
+    /// │ LSN            (8 bytes)  Log sequence number (local space)     │
     /// │ Previous LSN   (8 bytes)  Previous entry LSN (chain link)       │
     /// │ Entry Size     (4 bytes)  Size of data payload                  │
     /// │ Reserved       (4 bytes)  Reserved for future use               │
+    /// │ Writer Epoch   (8 bytes)  The writer's epoch (0 = no key)       │
+    /// │ Writer LSN     (8 bytes)  The writer's LSN (0 = no key)         │
     /// ├─────────────────────────────────────────────────────────────────┤
     /// │ DATA PORTION (variable):                                        │
     /// │   - TxnID (8 bytes)                                             │
@@ -439,6 +471,12 @@ impl WALEntry {
 
         // Reserved (4 bytes)
         buf.extend_from_slice(&[0u8; 4]);
+
+        // Writer epoch (8 bytes) - the writer's incarnation, 0 = no key
+        buf.extend_from_slice(&self.writer_epoch.to_le_bytes());
+
+        // Writer LSN (8 bytes) - the writer's position, 0 = no key
+        buf.extend_from_slice(&self.writer_lsn.to_le_bytes());
 
         // ========== DATA PORTION ==========
         // TxnID (8 bytes)
@@ -521,6 +559,8 @@ impl WALEntry {
 
         let lsn = u64::from_le_bytes(header[8..16].try_into().unwrap());
         let previous_lsn = u64::from_le_bytes(header[16..24].try_into().unwrap());
+        let writer_epoch = u64::from_le_bytes(header[32..40].try_into().unwrap());
+        let writer_lsn = u64::from_le_bytes(header[40..48].try_into().unwrap());
 
         // Minimum size: txnID(8) + tableNameLen(2) + rowID(8) + op(1) + ts(8) + dataLen(4) + CRC(4) = 35
         if data.len() < 35 {
@@ -622,6 +662,8 @@ impl WALEntry {
         Ok(WALEntry {
             lsn,
             previous_lsn,
+            writer_epoch,
+            writer_lsn,
             flags,
             txn_id,
             table_name,
@@ -1049,6 +1091,11 @@ pub struct WALManager {
     /// Count of in-flight writes (entries taken from buffer but not yet written to disk)
     /// Used to prevent race condition during checkpoint where LSN is read but data isn't on disk yet
     in_flight_writes: AtomicU64,
+    /// This node's **writer epoch**: the incarnation of this node as a
+    /// writer. It goes on every entry this node writes, so that a peer can
+    /// tell this writer's order from another writer's, and so that a restart
+    /// does not look like a writer rotation.
+    writer_epoch: u64,
 }
 
 impl WALManager {
@@ -1279,6 +1326,9 @@ impl WALManager {
         // Extract sequence number from filename (e.g., "wal_00000001.log" -> 1)
         let initial_sequence = Self::extract_sequence_from_filename(&wal_filename).unwrap_or(0);
 
+        // This node's writer epoch, stable across restarts.
+        let writer_epoch = Self::load_or_create_epoch(&path)?;
+
         Ok(Self {
             path,
             wal_file: Mutex::new(wal_file),
@@ -1298,7 +1348,45 @@ impl WALManager {
             current_file_position: AtomicU64::new(initial_file_position),
             wal_sequence: AtomicU64::new(initial_sequence),
             in_flight_writes: AtomicU64::new(0),
+            writer_epoch,
         })
+    }
+
+    /// This node's writer epoch, read from the WAL directory or created on
+    /// first use.
+    ///
+    /// The epoch is persisted beside the log, because it must not change when
+    /// the node restarts: a peer that saw the epoch change would read it as a
+    /// writer rotation, and would start its number space again.
+    fn load_or_create_epoch(path: &Path) -> Result<u64> {
+        let epoch_path = path.join("writer-epoch");
+        if let Ok(bytes) = fs::read(&epoch_path) {
+            if bytes.len() >= 8 {
+                let mut buf = [0u8; 8];
+                buf.copy_from_slice(&bytes[..8]);
+                let epoch = u64::from_le_bytes(buf);
+                if epoch != 0 {
+                    return Ok(epoch);
+                }
+            }
+        }
+
+        // A fresh epoch. Zero is reserved for "this entry carries no writer
+        // key", so it is never handed out.
+        let epoch = loop {
+            let candidate = rand::random::<u64>();
+            if candidate != 0 {
+                break candidate;
+            }
+        };
+        fs::write(&epoch_path, epoch.to_le_bytes())
+            .map_err(|e| Error::internal(format!("failed to write the writer epoch: {}", e)))?;
+        Ok(epoch)
+    }
+
+    /// This node's writer epoch.
+    pub fn writer_epoch(&self) -> u64 {
+        self.writer_epoch
     }
 
     /// Extract sequence number from WAL filename
@@ -1350,6 +1438,18 @@ impl WALManager {
             ));
         }
         entry.lsn = self.current_lsn.fetch_add(1, Ordering::SeqCst) + 1;
+
+        // The writer's key. An entry this node wrote gets this node's epoch
+        // and this node's LSN. An entry that arrived from a peer keeps the
+        // writer's key it came with, because the writer's number space is
+        // not this node's — renumbering it is what made a peer's watermark
+        // and the peer's order two different things.
+        //
+        // See RFC-0978 §The requirements, R14.
+        if entry.writer_lsn == 0 {
+            entry.writer_epoch = self.writer_epoch;
+            entry.writer_lsn = entry.lsn;
+        }
 
         // Update previous_lsn for next entry's chain link
         self.previous_lsn.store(entry.lsn, Ordering::Release);
@@ -1721,8 +1821,11 @@ impl WALManager {
             };
 
             loop {
-                // Read 32-byte header
-                let mut header_buf = [0u8; 32];
+                // Read the whole header. The header length is fixed by the
+                // format version, and the entry's integrity check covers the
+                // header as well as the data, so the reader must hand the
+                // whole header to `WALEntry::decode`.
+                let mut header_buf = [0u8; WAL_HEADER_SIZE as usize];
                 match file.read_exact(&mut header_buf) {
                     Ok(()) => {}
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
@@ -1732,28 +1835,26 @@ impl WALManager {
                 // Check magic marker
                 let magic = u32::from_le_bytes(header_buf[0..4].try_into().unwrap());
                 if magic != WAL_ENTRY_MAGIC {
-                    let _ = file.seek(SeekFrom::Current(-32));
+                    let _ = file.seek(SeekFrom::Current(-(WAL_HEADER_SIZE as i64)));
                     if !Self::scan_for_magic(&mut file) {
                         break;
                     }
                     continue;
                 }
 
+                // A file written by another format version is not read
+                // further: its entries have a different header length, so
+                // the offsets below would not describe it.
+                if header_buf[4] != WAL_FORMAT_VERSION {
+                    break;
+                }
+
                 // Parse the header for navigation. The flags and the chain
                 // link are read by `WALEntry::decode`, which also verifies
                 // them: the check covers the header, not only the data.
-                let header_size = u16::from_le_bytes(header_buf[6..8].try_into().unwrap()) as usize;
                 let lsn = u64::from_le_bytes(header_buf[8..16].try_into().unwrap());
                 let entry_size =
                     u32::from_le_bytes(header_buf[24..28].try_into().unwrap()) as usize;
-
-                // Skip any additional header bytes
-                if header_size > 32 {
-                    let extra = header_size - 32;
-                    if file.seek(SeekFrom::Current(extra as i64)).is_err() {
-                        break;
-                    }
-                }
 
                 // Sanity check on size
                 let total_data_size = entry_size + 4;
@@ -2404,6 +2505,10 @@ impl WALManager {
                     .duration_since(UNIX_EPOCH)
                     .map(|d| d.as_nanos() as i64)
                     .unwrap_or(0),
+                // A marker carries no writer key: it is a statement about
+                // this node's log, not about a writer's order.
+                writer_epoch: 0,
+                writer_lsn: 0,
             };
             let encoded = marker_entry.encode();
             temp_wal_file
@@ -2692,8 +2797,9 @@ mod tests {
         let encoded = entry.encode();
         assert!(!encoded.is_empty());
 
-        // 32-byte header format: magic(4) + version(1) + flags(1) + header_size(2) +
-        // LSN(8) + prev_lsn(8) + entry_size(4) + reserved(4) = 32 bytes
+        // Header format: magic(4) + version(1) + flags(1) + header_size(2) +
+        // LSN(8) + prev_lsn(8) + entry_size(4) + reserved(4) +
+        // writer_epoch(8) + writer_lsn(8) = 48 bytes
         // Verify header
         let magic = u32::from_le_bytes(encoded[0..4].try_into().unwrap());
         assert_eq!(magic, WAL_ENTRY_MAGIC);
@@ -2708,8 +2814,15 @@ mod tests {
         let previous_lsn = u64::from_le_bytes(encoded[16..24].try_into().unwrap());
         assert_eq!(previous_lsn, 41);
 
-        // Data starts at offset 32, includes CRC at end
-        let decoded = WALEntry::decode(&encoded[..32], &encoded[32..]).unwrap();
+        // The writer's ordering key rides in the header.
+        let writer_epoch = u64::from_le_bytes(encoded[32..40].try_into().unwrap());
+        assert_eq!(writer_epoch, 0);
+        let writer_lsn = u64::from_le_bytes(encoded[40..48].try_into().unwrap());
+        assert_eq!(writer_lsn, 0);
+
+        // Data starts after the header, and the CRC is at the end.
+        let hdr = WAL_HEADER_SIZE as usize;
+        let decoded = WALEntry::decode(&encoded[..hdr], &encoded[hdr..]).unwrap();
 
         assert_eq!(decoded.lsn, entry.lsn);
         assert_eq!(decoded.previous_lsn, entry.previous_lsn);
@@ -2736,13 +2849,14 @@ mod tests {
 
         let mut encoded = entry.encode();
 
-        // Corrupt the data portion (after 32-byte header)
-        if encoded.len() > 40 {
-            encoded[40] ^= 0xFF; // Flip some bits in data portion
+        // Corrupt the data portion (after the header)
+        let hdr = WAL_HEADER_SIZE as usize;
+        if encoded.len() > hdr + 8 {
+            encoded[hdr + 8] ^= 0xFF; // Flip some bits in data portion
         }
 
         // Decode should fail due to CRC mismatch
-        let result = WALEntry::decode(&encoded[..32], &encoded[32..]);
+        let result = WALEntry::decode(&encoded[..hdr], &encoded[hdr..]);
         assert!(result.is_err());
         assert!(result
             .unwrap_err()
@@ -2768,11 +2882,12 @@ mod tests {
         entry.previous_lsn = 6;
         entry.flags = WalFlags::NONE;
         let encoded = entry.encode();
+        let hdr = WAL_HEADER_SIZE as usize;
 
         // A flipped byte of the ordering key fails the check.
         let mut corrupted = encoded.clone();
         corrupted[8] ^= 0xFF;
-        let result = WALEntry::decode(&corrupted[..32], &corrupted[32..]);
+        let result = WALEntry::decode(&corrupted[..hdr], &corrupted[hdr..]);
         assert!(
             result.is_err(),
             "a corrupted LSN must not pass the integrity check"
@@ -2786,16 +2901,69 @@ mod tests {
         // parse, so a forged flag is a forged entry.
         let mut corrupted = encoded.clone();
         corrupted[5] ^= 0x01;
-        let result = WALEntry::decode(&corrupted[..32], &corrupted[32..]);
+        let result = WALEntry::decode(&corrupted[..hdr], &corrupted[hdr..]);
         assert!(
             result.is_err(),
             "a corrupted flag must not pass the integrity check"
         );
 
         // The entry itself still decodes.
-        let decoded = WALEntry::decode(&encoded[..32], &encoded[32..]).unwrap();
+        let decoded = WALEntry::decode(&encoded[..hdr], &encoded[hdr..]).unwrap();
         assert_eq!(decoded.lsn, 7);
         assert_eq!(decoded.previous_lsn, 6);
+    }
+
+    #[test]
+    fn test_relayed_entry_keeps_the_writers_key() {
+        // The writer's number space is not this node's. Renumbering a
+        // relayed entry is what made a peer's watermark and the peer's order
+        // two different things.
+        //
+        // See RFC-0978 §The requirements, R14.
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("wal");
+        let wal = WALManager::new(&wal_path, SyncMode::Full).unwrap();
+
+        // An entry this node wrote: the key is this node's.
+        let local = WALEntry::new(1, "t".to_string(), 1, WALOperationType::Insert, vec![1]);
+        let local_lsn = wal.append_entry(local).unwrap();
+        wal.write_commit_marker(1).unwrap();
+
+        // An entry that arrived from a peer: the key is the writer's, and it
+        // is not renumbered.
+        let mut relayed = WALEntry::new(2, "t".to_string(), 2, WALOperationType::Insert, vec![2]);
+        relayed.writer_epoch = 4242;
+        relayed.writer_lsn = 99;
+        wal.append_entry(relayed).unwrap();
+        wal.write_commit_marker(2).unwrap();
+
+        let epoch = wal.writer_epoch();
+        wal.close().unwrap();
+
+        // Read the entries back.
+        let wal = WALManager::new(&wal_path, SyncMode::Full).unwrap();
+        assert_eq!(
+            wal.writer_epoch(),
+            epoch,
+            "the writer's epoch must survive a restart: a peer that saw it change would read it as a writer rotation"
+        );
+        let mut keys = Vec::new();
+        wal.replay_two_phase(0, |entry| {
+            keys.push((entry.writer_epoch, entry.writer_lsn));
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(
+            keys.contains(&(4242, 99)),
+            "the writer's key must survive the relay, got {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|(e, l)| *e == epoch && *l == local_lsn),
+            "a local entry must carry this node's own key, got {keys:?}"
+        );
+
+        wal.close().unwrap();
     }
 
     #[test]
@@ -2822,6 +2990,8 @@ mod tests {
             operation: WALOperationType::Commit,
             data: Vec::new(),
             timestamp: 0,
+            writer_epoch: 0,
+            writer_lsn: 0,
         };
         assert!(marker.is_marker_entry());
 

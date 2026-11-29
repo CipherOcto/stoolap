@@ -35,6 +35,7 @@
 //! ```
 //!
 
+pub mod applied_keys;
 pub mod arena;
 pub mod engine;
 pub mod file_lock;
@@ -58,6 +59,7 @@ pub use crate::storage::index::{
 };
 
 // Re-export main types
+pub use applied_keys::{AppliedKeys, KeyOutcome};
 pub use engine::{CleanupHandle, MVCCEngine};
 pub use persistence::{
     deserialize_row_version, deserialize_value, serialize_row_version, serialize_value,
