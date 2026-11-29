@@ -33,6 +33,7 @@
 //!
 //! See RFC-0978 §The requirements, R3, R10, R14 and R19.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the arrival of a writer key means.
@@ -74,8 +75,8 @@ impl AppliedKeys {
     pub fn observe(&mut self, epoch: u64, lsn: u64) -> KeyOutcome {
         // The first key this reader applies for this writer opens the run.
         // Everything after it is measured against that base.
-        if !self.base.contains_key(&epoch) {
-            self.base.insert(epoch, lsn);
+        if let Entry::Vacant(base) = self.base.entry(epoch) {
+            base.insert(lsn);
             self.contiguous.insert(epoch, lsn);
             self.highest.insert(epoch, lsn);
             return KeyOutcome::Applied;
