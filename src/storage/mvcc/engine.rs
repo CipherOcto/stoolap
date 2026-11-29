@@ -47,9 +47,9 @@ use crate::storage::mvcc::wal_manager::WALOperationType;
 #[cfg(test)]
 use crate::storage::mvcc::VisibilityChecker;
 use crate::storage::mvcc::{
-    AppliedKeys, InstallOutcome, KeyOutcome, MVCCTable, MvccTransaction, PersistenceManager,
-    PkIndex, RowVersion, TransactionEngineOperations, TransactionRegistry, TransactionVersionStore,
-    VersionStore, INVALID_TRANSACTION_ID,
+    AppliedKeys, InstallOutcome, KeyOutcome, LogGap, MVCCTable, MvccTransaction,
+    PersistenceManager, PkIndex, RowVersion, TransactionEngineOperations, TransactionRegistry,
+    TransactionVersionStore, VersionStore, INVALID_TRANSACTION_ID,
 };
 use crate::storage::traits::{Engine, Index, Table, Transaction};
 
@@ -3919,6 +3919,40 @@ impl MVCCEngine {
             },
         )?;
         Ok(entries)
+    }
+
+    /// Read the WAL entries the writer can serve for a range, and the holes
+    /// in it.
+    ///
+    /// The serving side is half the contract: a reader that loses an entry on
+    /// the way out is as lossy as one that loses it on the way in. So the
+    /// holes are **named**, not skipped.
+    ///
+    /// An entry of a transaction that **aborted** is not served: the writer
+    /// knows it will never commit. An entry of a transaction that has **no
+    /// marker yet** is served: the writer does not know that it will not
+    /// commit, and dropping it would lose a fact that nobody can prove is
+    /// absent.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R12.
+    pub fn read_wal_range_with_gaps(
+        &self,
+        from_lsn: u64,
+        to_lsn: u64,
+    ) -> Result<(Vec<Vec<u8>>, Vec<LogGap>)> {
+        if from_lsn > to_lsn {
+            return Err(Error::internal(format!(
+                "read_wal_range_with_gaps: from ({}) > to ({})",
+                from_lsn, to_lsn
+            )));
+        }
+        let pm = match self.persistence.as_ref().as_ref() {
+            Some(pm) if pm.is_enabled() => pm,
+            _ => return Ok((Vec::new(), Vec::new())),
+        };
+        let (entries, gaps) = pm.read_entries_with_gaps(from_lsn, to_lsn)?;
+        let encoded = entries.into_iter().map(|entry| entry.encode()).collect();
+        Ok((encoded, gaps))
     }
 
     /// Create a per-table snapshot. Mirrors `create_snapshot` for one table.

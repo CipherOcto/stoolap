@@ -578,6 +578,23 @@ impl PersistenceManager {
         wal.replay_two_phase(from_lsn, callback)
     }
 
+    /// Read the entries the writer can serve for a range, and the holes in
+    /// it.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R12.
+    pub fn read_entries_with_gaps(
+        &self,
+        from_lsn: u64,
+        to_lsn: u64,
+    ) -> Result<(
+        Vec<super::wal_manager::WALEntry>,
+        Vec<super::wal_manager::LogGap>,
+    )> {
+        let wal = self.wal.as_ref().ok_or(Error::WalNotInitialized)?;
+
+        wal.read_entries_with_gaps(from_lsn, to_lsn)
+    }
+
     /// Create a checkpoint and return the LSN at the checkpoint point
     ///
     /// Returns the LSN that represents the checkpoint point. All data up to

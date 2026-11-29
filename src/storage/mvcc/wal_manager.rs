@@ -31,6 +31,22 @@ use crate::storage::{PersistenceConfig, SyncMode};
 
 /// Magic bytes for WAL entry marker ("WALE" in ASCII)
 /// Used to detect entry boundaries and partial writes
+/// A hole in the log: a range of LSNs the writer cannot serve.
+///
+/// The extent is `None` when it is not known — the log stopped being
+/// readable, and the reader has to find out where it starts again.
+///
+/// See RFC-0978 §The requirements, R10.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogGap {
+    /// The first LSN of the hole.
+    pub from_lsn: u64,
+    /// The last LSN of the hole, when it is known.
+    pub to_lsn: Option<u64>,
+    /// Why the hole is there.
+    pub reason: String,
+}
+
 pub const WAL_ENTRY_MAGIC: u32 = 0x454C4157;
 
 /// Special transaction ID for marker entries (used after WAL truncation)
@@ -1740,6 +1756,147 @@ impl WALManager {
     ///
     /// Memory optimization: Uses streaming approach with two passes over WAL files
     /// instead of loading all entries into memory. Only txn_id HashSets are kept.
+    /// Read the entries the writer can serve for a range, and the holes in
+    /// it.
+    ///
+    /// The serving side is half the contract: a reader that loses an entry on
+    /// the way out is as lossy as one that loses it on the way in. So the
+    /// holes are **named**, not skipped.
+    ///
+    /// An entry of a transaction that **aborted** is not served: the writer
+    /// knows it will never commit. An entry of a transaction that has **no
+    /// marker yet** is served: the writer does not know that it will not
+    /// commit, and dropping it would lose a fact that nobody can prove is
+    /// absent. The reader decides what to do with an in-doubt entry, and it
+    /// cannot decide about an entry it was never shown.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R12.
+    pub fn read_entries_with_gaps(
+        &self,
+        from_lsn: u64,
+        to_lsn: u64,
+    ) -> Result<(Vec<WALEntry>, Vec<LogGap>)> {
+        self.flush()?;
+
+        let mut wal_files: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&self.path) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if (name.starts_with("wal-") || name.starts_with("wal_")) && name.ends_with(".log")
+                {
+                    wal_files.push(entry.path());
+                }
+            }
+        }
+        wal_files.sort_by_key(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(Self::extract_lsn_from_filename)
+                .unwrap_or(0)
+        });
+
+        let mut entries: Vec<WALEntry> = Vec::new();
+        let mut gaps: Vec<LogGap> = Vec::new();
+        let mut aborted_txns: I64Set = I64Set::new();
+        let mut last_lsn: Option<u64> = None;
+
+        for wal_path in &wal_files {
+            let mut file = match File::open(wal_path) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+
+            loop {
+                // Read the whole header: the entry's integrity check covers
+                // it, and the reader needs the LSN to name a hole.
+                let mut header_buf = [0u8; WAL_HEADER_SIZE as usize];
+                match file.read_exact(&mut header_buf) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(_) => break,
+                }
+
+                let magic = u32::from_le_bytes(header_buf[0..4].try_into().unwrap());
+                if magic != WAL_ENTRY_MAGIC || header_buf[4] != WAL_FORMAT_VERSION {
+                    // The rest of this file cannot be read. The hole starts
+                    // after the last entry that was read, and its extent is
+                    // not known.
+                    let from = last_lsn.map(|l| l + 1).unwrap_or(from_lsn);
+                    gaps.push(LogGap {
+                        from_lsn: from,
+                        to_lsn: None,
+                        reason: "the log is not readable from here".to_string(),
+                    });
+                    break;
+                }
+
+                let lsn = u64::from_le_bytes(header_buf[8..16].try_into().unwrap());
+                let entry_size =
+                    u32::from_le_bytes(header_buf[24..28].try_into().unwrap()) as usize;
+
+                if entry_size > 64 * 1024 * 1024 {
+                    let from = last_lsn.map(|l| l + 1).unwrap_or(from_lsn);
+                    gaps.push(LogGap {
+                        from_lsn: from,
+                        to_lsn: None,
+                        reason: "the log is not readable from here".to_string(),
+                    });
+                    break;
+                }
+
+                let mut data = vec![0u8; entry_size + 4];
+                if file.read_exact(&mut data).is_err() {
+                    // The entry is truncated: the LSN is known, the content
+                    // is not.
+                    gaps.push(LogGap {
+                        from_lsn: lsn,
+                        to_lsn: Some(lsn),
+                        reason: "the entry is truncated".to_string(),
+                    });
+                    break;
+                }
+
+                last_lsn = Some(last_lsn.map(|l| l.max(lsn)).unwrap_or(lsn));
+
+                match WALEntry::decode(&header_buf[..], &data) {
+                    Ok(entry) => {
+                        if entry.is_abort_marker() {
+                            // The writer knows this transaction will never
+                            // commit, so its entries are not served.
+                            aborted_txns.insert(entry.txn_id);
+                        } else if lsn >= from_lsn && lsn <= to_lsn {
+                            entries.push(entry);
+                        }
+                    }
+                    Err(e) => {
+                        // The entry is in the log and cannot be read. That is
+                        // a hole the peer must know about.
+                        gaps.push(LogGap {
+                            from_lsn: lsn,
+                            to_lsn: Some(lsn),
+                            reason: e.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // The entries of an aborted transaction are not served.
+        entries.retain(|entry| !aborted_txns.contains(entry.txn_id));
+
+        // The tail of the range: the writer does not have those entries.
+        let log_end = last_lsn.unwrap_or(0);
+        if log_end < to_lsn {
+            gaps.push(LogGap {
+                from_lsn: log_end + 1,
+                to_lsn: Some(to_lsn),
+                reason: "the log does not reach that far".to_string(),
+            });
+        }
+
+        Ok((entries, gaps))
+    }
+
     pub fn replay_two_phase<F>(
         &self,
         from_lsn: u64,
@@ -3215,6 +3372,139 @@ mod tests {
         let entry2 = WALEntry::commit(1);
         let lsn2 = wal.append_entry(entry2).unwrap();
         assert_eq!(lsn2, 2);
+
+        wal.close().unwrap();
+    }
+
+    #[test]
+    fn the_serving_side_names_a_hole() {
+        // A reader that loses an entry on the way out is as lossy as one that
+        // loses it on the way in. The hole is named, not skipped.
+        //
+        // See RFC-0978 §The requirements, R10.
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("wal");
+
+        let first_len;
+        {
+            let wal = WALManager::new(&wal_path, SyncMode::Full).unwrap();
+
+            let mut lengths = Vec::new();
+            for i in 1..=3 {
+                let entry = WALEntry::new(
+                    i,
+                    format!("table_{}", i),
+                    i * 100,
+                    WALOperationType::Insert,
+                    vec![i as u8; 4],
+                );
+                lengths.push(entry.encode().len());
+                wal.append_entry(entry).unwrap();
+            }
+            first_len = lengths[0];
+            wal.close().unwrap();
+        }
+
+        // Corrupt the second entry's payload. The header stays readable, so
+        // the hole can be named.
+        let mut wal_file = None;
+        for entry in std::fs::read_dir(&wal_path).unwrap() {
+            let path = entry.unwrap().path();
+            if path.to_string_lossy().ends_with(".log") {
+                wal_file = Some(path);
+            }
+        }
+        let wal_file = wal_file.expect("a WAL file");
+        let mut bytes = std::fs::read(&wal_file).unwrap();
+        let corrupt_at = first_len + WAL_HEADER_SIZE as usize + 2;
+        bytes[corrupt_at] ^= 0xFF;
+        std::fs::write(&wal_file, &bytes).unwrap();
+
+        let wal = WALManager::new(&wal_path, SyncMode::Full).unwrap();
+        let (entries, gaps) = wal.read_entries_with_gaps(1, 3).unwrap();
+
+        // The first and the third are served; the second is a named hole.
+        let served: Vec<u64> = entries.iter().map(|e| e.lsn).collect();
+        assert_eq!(served, vec![1, 3]);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].from_lsn, 2);
+        assert_eq!(gaps[0].to_lsn, Some(2));
+
+        wal.close().unwrap();
+    }
+
+    #[test]
+    fn the_serving_side_serves_an_in_doubt_transaction() {
+        // An entry of a transaction that aborted is not served: the writer
+        // knows it will never commit. An entry of a transaction with no
+        // marker yet IS served: the writer does not know that it will not
+        // commit, and dropping it would lose a fact nobody can prove absent.
+        //
+        // See RFC-0978 §The requirements, R10 and R12.
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("wal");
+
+        {
+            let wal = WALManager::new(&wal_path, SyncMode::Full).unwrap();
+
+            // Transaction 1 commits.
+            let committed = WALEntry::new(1, "t".to_string(), 1, WALOperationType::Insert, vec![1]);
+            wal.append_entry(committed).unwrap();
+            wal.write_commit_marker(1).unwrap();
+
+            // Transaction 2 aborts.
+            let aborted = WALEntry::new(2, "t".to_string(), 2, WALOperationType::Insert, vec![2]);
+            wal.append_entry(aborted).unwrap();
+            wal.write_abort_marker(2).unwrap();
+
+            // Transaction 3 has no marker at all: it is in doubt.
+            let in_doubt = WALEntry::new(3, "t".to_string(), 3, WALOperationType::Insert, vec![3]);
+            wal.append_entry(in_doubt).unwrap();
+
+            wal.close().unwrap();
+        }
+
+        let wal = WALManager::new(&wal_path, SyncMode::Full).unwrap();
+        let (entries, _gaps) = wal.read_entries_with_gaps(1, 100).unwrap();
+
+        let txn_ids: Vec<i64> = entries.iter().map(|e| e.txn_id).collect();
+        assert!(
+            txn_ids.contains(&1),
+            "a committed transaction's entries are served"
+        );
+        assert!(
+            !txn_ids.contains(&2),
+            "an aborted transaction's entries are not served"
+        );
+        assert!(
+            txn_ids.contains(&3),
+            "an in-doubt transaction's entries are served"
+        );
+
+        wal.close().unwrap();
+    }
+
+    #[test]
+    fn the_serving_side_reports_the_tail_of_the_range() {
+        // The peer asked for more than the log holds. The tail is a gap the
+        // peer can see, not a silent short read.
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("wal");
+
+        {
+            let wal = WALManager::new(&wal_path, SyncMode::Full).unwrap();
+            let entry = WALEntry::new(1, "t".to_string(), 1, WALOperationType::Insert, vec![1]);
+            wal.append_entry(entry).unwrap();
+            wal.close().unwrap();
+        }
+
+        let wal = WALManager::new(&wal_path, SyncMode::Full).unwrap();
+        let (entries, gaps) = wal.read_entries_with_gaps(1, 50).unwrap();
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].from_lsn, 2);
+        assert_eq!(gaps[0].to_lsn, Some(50));
 
         wal.close().unwrap();
     }

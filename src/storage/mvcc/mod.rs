@@ -78,7 +78,7 @@ pub use version_store::{
     TransactionVersionStore, VersionStore, VisibilityChecker, WriteSetEntry,
 };
 pub use wal_manager::{
-    CheckpointMetadata, WALEntry, WALManager, WALOperationType, DEFAULT_WAL_BUFFER_SIZE,
+    CheckpointMetadata, LogGap, WALEntry, WALManager, WALOperationType, DEFAULT_WAL_BUFFER_SIZE,
     DEFAULT_WAL_FLUSH_TRIGGER, DEFAULT_WAL_MAX_SIZE,
 };
 pub use zonemap::{
