@@ -3556,9 +3556,7 @@ impl MVCCEngine {
         &self,
         entry: &[u8],
     ) -> std::result::Result<(), ApplyWalEntryError> {
-        use crate::storage::mvcc::wal_manager::{
-            WAL_ENTRY_MAGIC, WAL_FORMAT_VERSION, WAL_HEADER_SIZE,
-        };
+        use crate::storage::mvcc::wal_manager::WAL_HEADER_SIZE;
 
         if !self.is_open() {
             return Err(ApplyWalEntryError::Apply(Error::EngineNotOpen));
@@ -3572,62 +3570,13 @@ impl MVCCEngine {
             )));
         }
 
-        let magic =
-            u32::from_le_bytes(entry[0..4].try_into().map_err(|_| {
-                ApplyWalEntryError::Decode("WAL entry magic: try_into failed".into())
-            })?);
-        if magic != WAL_ENTRY_MAGIC {
-            return Err(ApplyWalEntryError::Decode(format!(
-                "invalid WAL entry magic: 0x{magic:08X} (expected 0x{WAL_ENTRY_MAGIC:08X})"
-            )));
-        }
-
-        let version = entry[4];
-        if version != WAL_FORMAT_VERSION {
-            return Err(ApplyWalEntryError::Decode(format!(
-                "unsupported WAL version: {version} (expected {WAL_FORMAT_VERSION})"
-            )));
-        }
-
-        let flags_byte = entry[5];
-        let flags = crate::storage::mvcc::wal_manager::WalFlags::from_byte(flags_byte);
-
-        let header_size = u16::from_le_bytes(entry[6..8].try_into().map_err(|_| {
-            ApplyWalEntryError::Decode("WAL entry header_size: try_into failed".into())
-        })?);
-        if header_size != WAL_HEADER_SIZE {
-            return Err(ApplyWalEntryError::Decode(format!(
-                "WAL entry header_size mismatch: {header_size} (expected {WAL_HEADER_SIZE})"
-            )));
-        }
-
-        let lsn =
-            u64::from_le_bytes(entry[8..16].try_into().map_err(|_| {
-                ApplyWalEntryError::Decode("WAL entry lsn: try_into failed".into())
-            })?);
-
-        let previous_lsn = u64::from_le_bytes(entry[16..24].try_into().map_err(|_| {
-            ApplyWalEntryError::Decode("WAL entry previous_lsn: try_into failed".into())
-        })?);
-
-        let entry_size = u32::from_le_bytes(entry[24..28].try_into().map_err(|_| {
-            ApplyWalEntryError::Decode("WAL entry entry_size: try_into failed".into())
-        })?) as usize;
-
-        let data_portion = &entry[WAL_HEADER_SIZE as usize..];
-        if data_portion.len() < entry_size + 4 {
-            return Err(ApplyWalEntryError::Decode(format!(
-                "WAL entry data truncated: have {} bytes, need {}",
-                data_portion.len(),
-                entry_size + 4
-            )));
-        }
-
+        // The header and the data are decoded together, and the entry's own
+        // integrity check covers both. The header holds the bytes that select
+        // the parse (the flags) and the order (the LSN), so a check over the
+        // data alone leaves them free to be changed without detection.
         let wal_entry = crate::storage::mvcc::wal_manager::WALEntry::decode(
-            lsn,
-            previous_lsn,
-            flags,
-            data_portion,
+            &entry[..WAL_HEADER_SIZE as usize],
+            &entry[WAL_HEADER_SIZE as usize..],
         )
         .map_err(|e| ApplyWalEntryError::Decode(format!("WALEntry::decode failed: {e}")))?;
         self.apply_wal_entry_mode(wal_entry, ApplyMode::Replicated)
@@ -3657,9 +3606,7 @@ impl MVCCEngine {
         &self,
         entry: &[u8],
     ) -> std::result::Result<(), ApplyWalEntryError> {
-        use crate::storage::mvcc::wal_manager::{
-            WAL_ENTRY_MAGIC, WAL_FORMAT_VERSION, WAL_HEADER_SIZE,
-        };
+        use crate::storage::mvcc::wal_manager::WAL_HEADER_SIZE;
 
         if !self.is_open() {
             return Err(ApplyWalEntryError::Apply(Error::EngineNotOpen));
@@ -3673,62 +3620,13 @@ impl MVCCEngine {
             )));
         }
 
-        let magic =
-            u32::from_le_bytes(entry[0..4].try_into().map_err(|_| {
-                ApplyWalEntryError::Decode("WAL entry magic: try_into failed".into())
-            })?);
-        if magic != WAL_ENTRY_MAGIC {
-            return Err(ApplyWalEntryError::Decode(format!(
-                "invalid WAL entry magic: 0x{magic:08X} (expected 0x{WAL_ENTRY_MAGIC:08X})"
-            )));
-        }
-
-        let version = entry[4];
-        if version != WAL_FORMAT_VERSION {
-            return Err(ApplyWalEntryError::Decode(format!(
-                "unsupported WAL version: {version} (expected {WAL_FORMAT_VERSION})"
-            )));
-        }
-
-        let flags_byte = entry[5];
-        let flags = crate::storage::mvcc::wal_manager::WalFlags::from_byte(flags_byte);
-
-        let header_size = u16::from_le_bytes(entry[6..8].try_into().map_err(|_| {
-            ApplyWalEntryError::Decode("WAL entry header_size: try_into failed".into())
-        })?);
-        if header_size != WAL_HEADER_SIZE {
-            return Err(ApplyWalEntryError::Decode(format!(
-                "WAL entry header_size mismatch: {header_size} (expected {WAL_HEADER_SIZE})"
-            )));
-        }
-
-        let lsn =
-            u64::from_le_bytes(entry[8..16].try_into().map_err(|_| {
-                ApplyWalEntryError::Decode("WAL entry lsn: try_into failed".into())
-            })?);
-
-        let previous_lsn = u64::from_le_bytes(entry[16..24].try_into().map_err(|_| {
-            ApplyWalEntryError::Decode("WAL entry previous_lsn: try_into failed".into())
-        })?);
-
-        let entry_size = u32::from_le_bytes(entry[24..28].try_into().map_err(|_| {
-            ApplyWalEntryError::Decode("WAL entry entry_size: try_into failed".into())
-        })?) as usize;
-
-        let data_portion = &entry[WAL_HEADER_SIZE as usize..];
-        if data_portion.len() < entry_size + 4 {
-            return Err(ApplyWalEntryError::Decode(format!(
-                "WAL entry data truncated: have {} bytes, need {}",
-                data_portion.len(),
-                entry_size + 4
-            )));
-        }
-
+        // The header and the data are decoded together, and the entry's own
+        // integrity check covers both. The header holds the bytes that select
+        // the parse (the flags) and the order (the LSN), so a check over the
+        // data alone leaves them free to be changed without detection.
         let wal_entry = crate::storage::mvcc::wal_manager::WALEntry::decode(
-            lsn,
-            previous_lsn,
-            flags,
-            data_portion,
+            &entry[..WAL_HEADER_SIZE as usize],
+            &entry[WAL_HEADER_SIZE as usize..],
         )
         .map_err(|e| ApplyWalEntryError::Decode(format!("WALEntry::decode failed: {e}")))?;
 

@@ -463,20 +463,65 @@ impl WALEntry {
         buf.extend_from_slice(&payload_data);
 
         // ========== CRC32 (4 bytes) ==========
-        // Calculate CRC over data portion only (starting after 32-byte header)
-        // This allows decode() to verify integrity without needing the header bytes
-        let crc = crc32fast::hash(&buf[WAL_HEADER_SIZE as usize..]);
+        // The CRC covers the header AND the data.
+        //
+        // The header holds the bytes that select the parse (the flags) and
+        // the order (the LSN), so a check over the data alone leaves them
+        // free to be changed without detection. See RFC-0978 §The
+        // requirements, R15.
+        let crc = crc32fast::hash(&buf);
         buf.extend_from_slice(&crc.to_le_bytes());
 
         buf
     }
 
-    /// Decode entry from data portion (after header has been parsed)
+    /// Decode an entry from its header and data portions.
     ///
     /// Parameters:
-    /// - lsn, previous_lsn, flags: extracted from header by caller
-    /// - data: data portion + CRC (4 bytes)
-    pub fn decode(lsn: u64, previous_lsn: u64, flags: WalFlags, data: &[u8]) -> Result<Self> {
+    /// - header: the entry's header bytes, at least `WAL_HEADER_SIZE` long
+    /// - data: the data portion plus the 4-byte CRC
+    ///
+    /// The integrity check covers **the header and the data**. The header
+    /// holds the bytes that select the parse (the flags) and the order (the
+    /// LSN), so a check over the data alone leaves them free to be changed
+    /// without detection.
+    ///
+    /// See RFC-0978 §The requirements, R15.
+    pub fn decode(header: &[u8], data: &[u8]) -> Result<Self> {
+        if header.len() < WAL_HEADER_SIZE as usize {
+            return Err(Error::internal(format!(
+                "WAL entry header too short: {} bytes (need {})",
+                header.len(),
+                WAL_HEADER_SIZE
+            )));
+        }
+
+        let magic = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        if magic != WAL_ENTRY_MAGIC {
+            return Err(Error::internal(format!(
+                "invalid WAL entry magic: 0x{magic:08X} (expected 0x{WAL_ENTRY_MAGIC:08X})"
+            )));
+        }
+
+        let version = header[4];
+        if version != WAL_FORMAT_VERSION {
+            return Err(Error::internal(format!(
+                "unsupported WAL entry version: {version} (expected {WAL_FORMAT_VERSION})"
+            )));
+        }
+
+        let flags = WalFlags::from_byte(header[5]);
+
+        let header_size = u16::from_le_bytes(header[6..8].try_into().unwrap());
+        if header_size != WAL_HEADER_SIZE {
+            return Err(Error::internal(format!(
+                "WAL entry header_size mismatch: {header_size} (expected {WAL_HEADER_SIZE})"
+            )));
+        }
+
+        let lsn = u64::from_le_bytes(header[8..16].try_into().unwrap());
+        let previous_lsn = u64::from_le_bytes(header[16..24].try_into().unwrap());
+
         // Minimum size: txnID(8) + tableNameLen(2) + rowID(8) + op(1) + ts(8) + dataLen(4) + CRC(4) = 35
         if data.len() < 35 {
             return Err(Error::internal(format!(
@@ -485,10 +530,13 @@ impl WALEntry {
             )));
         }
 
-        // Verify CRC32 (last 4 bytes)
+        // Verify the CRC32 (last 4 bytes) over the header AND the data.
         let crc_offset = data.len() - 4;
         let stored_crc = u32::from_le_bytes(data[crc_offset..].try_into().unwrap());
-        let computed_crc = crc32fast::hash(&data[..crc_offset]);
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(header);
+        hasher.update(&data[..crc_offset]);
+        let computed_crc = hasher.finalize();
 
         if stored_crc != computed_crc {
             return Err(Error::internal(format!(
@@ -1691,11 +1739,11 @@ impl WALManager {
                     continue;
                 }
 
-                // Parse header
-                let flags = WalFlags::from_byte(header_buf[5]);
+                // Parse the header for navigation. The flags and the chain
+                // link are read by `WALEntry::decode`, which also verifies
+                // them: the check covers the header, not only the data.
                 let header_size = u16::from_le_bytes(header_buf[6..8].try_into().unwrap()) as usize;
                 let lsn = u64::from_le_bytes(header_buf[8..16].try_into().unwrap());
-                let previous_lsn = u64::from_le_bytes(header_buf[16..24].try_into().unwrap());
                 let entry_size =
                     u32::from_le_bytes(header_buf[24..28].try_into().unwrap()) as usize;
 
@@ -1735,7 +1783,7 @@ impl WALManager {
                 }
 
                 // Decode entry
-                match WALEntry::decode(lsn, previous_lsn, flags, &data) {
+                match WALEntry::decode(&header_buf[..], &data) {
                     Ok(entry) => {
                         // Skip rotation/snapshot markers (internal WAL management)
                         if entry.is_marker_entry() {
@@ -2661,8 +2709,7 @@ mod tests {
         assert_eq!(previous_lsn, 41);
 
         // Data starts at offset 32, includes CRC at end
-        let decoded =
-            WALEntry::decode(entry.lsn, entry.previous_lsn, flags, &encoded[32..]).unwrap();
+        let decoded = WALEntry::decode(&encoded[..32], &encoded[32..]).unwrap();
 
         assert_eq!(decoded.lsn, entry.lsn);
         assert_eq!(decoded.previous_lsn, entry.previous_lsn);
@@ -2695,12 +2742,60 @@ mod tests {
         }
 
         // Decode should fail due to CRC mismatch
-        let result = WALEntry::decode(entry.lsn, entry.previous_lsn, entry.flags, &encoded[32..]);
+        let result = WALEntry::decode(&encoded[..32], &encoded[32..]);
         assert!(result.is_err());
         assert!(result
             .unwrap_err()
             .to_string()
             .contains("checksum mismatch"));
+    }
+
+    #[test]
+    fn test_wal_entry_crc_covers_the_header() {
+        // The header holds the bytes that select the parse (the flags) and
+        // the order (the LSN). A check over the data alone leaves them free
+        // to be changed without detection.
+        //
+        // See RFC-0978 §The requirements, R15.
+        let mut entry = WALEntry::new(
+            1,
+            "test".to_string(),
+            100,
+            WALOperationType::Insert,
+            vec![1, 2, 3],
+        );
+        entry.lsn = 7;
+        entry.previous_lsn = 6;
+        entry.flags = WalFlags::NONE;
+        let encoded = entry.encode();
+
+        // A flipped byte of the ordering key fails the check.
+        let mut corrupted = encoded.clone();
+        corrupted[8] ^= 0xFF;
+        let result = WALEntry::decode(&corrupted[..32], &corrupted[32..]);
+        assert!(
+            result.is_err(),
+            "a corrupted LSN must not pass the integrity check"
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("checksum mismatch"));
+
+        // A flipped byte of the flags fails the check: the flags select the
+        // parse, so a forged flag is a forged entry.
+        let mut corrupted = encoded.clone();
+        corrupted[5] ^= 0x01;
+        let result = WALEntry::decode(&corrupted[..32], &corrupted[32..]);
+        assert!(
+            result.is_err(),
+            "a corrupted flag must not pass the integrity check"
+        );
+
+        // The entry itself still decodes.
+        let decoded = WALEntry::decode(&encoded[..32], &encoded[32..]).unwrap();
+        assert_eq!(decoded.lsn, 7);
+        assert_eq!(decoded.previous_lsn, 6);
     }
 
     #[test]
