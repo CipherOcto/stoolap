@@ -59,6 +59,15 @@ octo-determin = { git = "https://github.com/CipherOcto/cipherocto", branch = "ne
 # Both the cipherocto workspace and the stoolap fork depend on it via git.
 # This breaks the Cargo workspace cycle (octo-sync is excluded from cipherocto;
 # stoolap is a single-package manifest, not a workspace member of cipherocto).
+#
+# The pin matters for the error surface: RFC-0862 v1.4.0 added two
+# `SyncError` variants (`WalAppendFail`, `SchemaDrift`) that map to the wire
+# codes `E_SYNC_WAL_APPEND_FAIL` and `E_SYNC_SCHEMA_DRIFT`, which is what
+# RFC-0862 §Error Handling names for exactly the refusals the replicated apply
+# makes. The lock file still points at the commit before that, so
+# `map_apply_error` in `src/sync_adapter.rs` cannot use them yet; run
+# `cargo update -p octo-sync` once the cipherocto `next` branch carries it, and
+# the mapping becomes exact.
 octo-sync = { git = "https://github.com/CipherOcto/cipherocto", branch = "next", optional = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync"], optional = true }
 

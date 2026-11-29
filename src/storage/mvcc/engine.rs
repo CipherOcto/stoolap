@@ -877,34 +877,147 @@ impl MVCCEngine {
     }
 
     /// Apply a single WAL entry during recovery
+    ///
+    /// Recovery is tolerant on purpose: a WAL that references something this
+    /// engine does not have is a WAL this engine must get past, and an entry
+    /// it cannot apply is skipped rather than fatal. The replicated apply is
+    /// not tolerant — see [`MVCCEngine::apply_wal_entry_mode`] — and the two
+    /// are separate on purpose.
     fn apply_wal_entry(&self, entry: crate::storage::mvcc::wal_manager::WALEntry) -> Result<()> {
+        self.apply_wal_entry_mode(entry, ApplyMode::Recovery)
+    }
+
+    /// Apply a single WAL entry, in either the recovery or the replicated mode.
+    ///
+    /// The two callers of the apply need different things, and the difference
+    /// is the whole of the replicated-apply contract:
+    ///
+    /// - **Recovery** must survive. An entry that cannot be applied is
+    ///   skipped, and the recovery continues. A WAL that mentions a table
+    ///   this engine does not have is a WAL this engine has to get past.
+    /// - **The replicated apply** must not. A peer that is told an apply
+    ///   succeeded when it did not will never ask for that entry again, and
+    ///   the entry it lost is a fact nobody can prove is absent. So an entry
+    ///   that cannot be applied is an error that names the cause.
+    ///
+    /// See RFC-0978 §The requirements, R9 and R16.
+    fn apply_wal_entry_mode(
+        &self,
+        entry: crate::storage::mvcc::wal_manager::WALEntry,
+        mode: ApplyMode,
+    ) -> Result<()> {
         use crate::storage::mvcc::persistence::{deserialize_row_version, IndexMetadata};
         use crate::storage::mvcc::wal_manager::WALOperationType;
+
+        if mode == ApplyMode::Replicated {
+            // A name from a peer becomes a key in the schema map, and the
+            // schema map's keys become components of filesystem paths. A name
+            // that is not an identifier is refused here, before it is used
+            // for either. See RFC-0978 §The requirements, R21.
+            //
+            // A commit or a rollback entry carries **no** table name — the
+            // format leaves it empty by design — so there is nothing to
+            // validate on those, and an empty name is not an invalid one.
+            let names_a_table = !matches!(
+                entry.operation,
+                WALOperationType::Commit | WALOperationType::Rollback
+            );
+            if names_a_table {
+                if let Some(reason) = crate::core::identifier_rejection(&entry.table_name) {
+                    return Err(Error::WalEntryInvalidIdentifier {
+                        name: entry.table_name.clone(),
+                        reason: reason.to_string(),
+                    });
+                }
+            }
+        }
 
         match entry.operation {
             WALOperationType::CreateTable => {
                 // Deserialize schema from entry data
-                if let Ok(schema) = self.deserialize_schema(&entry.data) {
-                    // Create the table (version store)
-                    let version_store = Arc::new(VersionStore::with_visibility_checker(
-                        schema.table_name.clone(),
-                        schema.clone(),
-                        registry_as_visibility_checker(&self.registry),
-                    ));
-
-                    // Register virtual PkIndex for INTEGER PRIMARY KEY
-                    register_pk_index(&schema, &version_store);
-
-                    let table_name = schema.table_name_lower.clone();
-
-                    {
-                        let mut schemas = self.schemas.write().unwrap();
-                        schemas.insert(table_name.clone(), CompactArc::new(schema));
+                let schema = match self.deserialize_schema(&entry.data) {
+                    Ok(schema) => schema,
+                    Err(e) => {
+                        if mode == ApplyMode::Replicated {
+                            return Err(Error::WalEntryDecode {
+                                table: entry.table_name.to_lowercase(),
+                                detail: e.to_string(),
+                            });
+                        }
+                        tracing::warn!(
+                            error = %e,
+                            "recovery: skipping a create-table entry whose schema did not decode"
+                        );
+                        return Ok(());
                     }
-                    {
-                        let mut stores = self.version_stores.write().unwrap();
-                        stores.insert(table_name, version_store);
+                };
+
+                if mode == ApplyMode::Replicated {
+                    // The name in the schema is the name that becomes a path
+                    // component, and it is a different name from the one in
+                    // the entry header.
+                    if let Some(reason) = crate::core::identifier_rejection(&schema.table_name) {
+                        return Err(Error::WalEntryInvalidIdentifier {
+                            name: schema.table_name.clone(),
+                            reason: reason.to_string(),
+                        });
                     }
+                }
+
+                let table_name = schema.table_name_lower.clone();
+
+                // A table the reader already has is **not** replaced by this
+                // entry. Replacing it discards the reader's own rows in that
+                // table, and a replicated entry is not allowed to do that —
+                // the reader's rows are the reader's. The old code inserted a
+                // brand-new empty store over the existing one, and never
+                // closed the old one.
+                {
+                    let schemas = self.schemas.read().unwrap();
+                    if let Some(existing) = schemas.get(&table_name) {
+                        if schemas_match(existing, &schema) {
+                            // The same table. The entry is a duplicate, and a
+                            // duplicate is a no-op: the reader keeps its own
+                            // copy, rows and all.
+                            return Ok(());
+                        }
+                        // The reader has a table of that name and a different
+                        // shape. That is a drift, and a drift is reported.
+                        if mode == ApplyMode::Replicated {
+                            return Err(Error::WalEntrySchemaDrift {
+                                table: table_name,
+                                detail: "the reader already has a table of that name with a \
+                                         different schema, and a replicated entry does not \
+                                         replace a table the reader has"
+                                    .to_string(),
+                            });
+                        }
+                        tracing::warn!(
+                            table = %table_name,
+                            "recovery: the table already exists with a different schema, \
+                             keeping the reader's copy"
+                        );
+                        return Ok(());
+                    }
+                }
+
+                // Create the table (version store)
+                let version_store = Arc::new(VersionStore::with_visibility_checker(
+                    schema.table_name.clone(),
+                    schema.clone(),
+                    registry_as_visibility_checker(&self.registry),
+                ));
+
+                // Register virtual PkIndex for INTEGER PRIMARY KEY
+                register_pk_index(&schema, &version_store);
+
+                {
+                    let mut schemas = self.schemas.write().unwrap();
+                    schemas.insert(table_name.clone(), CompactArc::new(schema));
+                }
+                {
+                    let mut stores = self.version_stores.write().unwrap();
+                    stores.insert(table_name, version_store);
                 }
             }
             WALOperationType::DropTable => {
@@ -999,14 +1112,51 @@ impl MVCCEngine {
                 }
             }
             WALOperationType::Insert | WALOperationType::Update => {
-                // Deserialize row version and apply to version store
-                if let Ok(row_version) = deserialize_row_version(&entry.data) {
-                    let table_name = entry.table_name.to_lowercase();
-                    if let Ok(store) = self.get_version_store(&table_name) {
-                        // Apply the version to the store
-                        store.apply_recovered_version(entry.row_id, row_version);
+                // Deserialize row version and apply to version store.
+                //
+                // The old code had three nested `if let Ok(...)`, so a
+                // payload that did not decode, and a table the reader does
+                // not have, and a store that refused the row, each dropped
+                // the entry — and the apply still reported success. In the
+                // replicated apply that is the worst outcome there is: the
+                // peer is told the entry was applied, and it was not.
+                let table_name = entry.table_name.to_lowercase();
+                let row_version = match deserialize_row_version(&entry.data) {
+                    Ok(row_version) => row_version,
+                    Err(e) => {
+                        if mode == ApplyMode::Replicated {
+                            return Err(Error::WalEntryDecode {
+                                table: table_name,
+                                detail: e.to_string(),
+                            });
+                        }
+                        tracing::warn!(
+                            table = %table_name,
+                            error = %e,
+                            "recovery: skipping an entry whose payload did not decode"
+                        );
+                        return Ok(());
                     }
-                }
+                };
+                let store = match self.get_version_store(&table_name) {
+                    Ok(store) => store,
+                    Err(e) => {
+                        if mode == ApplyMode::Replicated {
+                            return Err(Error::WalEntrySchemaDrift {
+                                table: table_name,
+                                detail: e.to_string(),
+                            });
+                        }
+                        tracing::warn!(
+                            table = %table_name,
+                            error = %e,
+                            "recovery: skipping an entry for a table this engine does not have"
+                        );
+                        return Ok(());
+                    }
+                };
+                // Apply the version to the store
+                store.apply_recovered_version(entry.row_id, row_version);
             }
             WALOperationType::Delete => {
                 // For deletes, we need to mark the row as deleted
@@ -3259,6 +3409,67 @@ impl Engine for MVCCEngine {
 // StoolapAdapter (src/sync_adapter.rs) behind the `sync` feature.
 // ========================================================================
 
+/// How the apply treats an entry it cannot apply.
+///
+/// Crash recovery and the replicated apply want opposite things from the same
+/// failure, so they are separate modes rather than one behaviour with a flag
+/// on it.
+///
+/// - [`ApplyMode::Recovery`] skips the entry and continues. A WAL that
+///   references something this engine does not have is a WAL this engine must
+///   get past.
+/// - [`ApplyMode::Replicated`] aborts the apply with an error that names the
+///   cause. A peer that is told an apply succeeded when it did not will never
+///   ask for that entry again.
+///
+/// See RFC-0978 §The requirements, R9 and R16.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyMode {
+    /// Crash recovery: an entry that cannot be applied is skipped.
+    Recovery,
+    /// The replicated apply: an entry that cannot be applied aborts the apply.
+    Replicated,
+}
+
+/// Whether the reader's schema and an incoming schema match.
+///
+/// "The schema matches" means: the same key columns, the same column names, and
+/// the same types, in any order. Any other difference is a drift.
+///
+/// See RFC-0978 §The requirements, R8.
+fn schemas_match(reader: &Schema, incoming: &Schema) -> bool {
+    if reader.column_count() != incoming.column_count() {
+        return false;
+    }
+
+    // The same key columns.
+    let reader_keys: Vec<&str> = reader
+        .primary_key_columns()
+        .iter()
+        .map(|c| c.name_lower.as_str())
+        .collect();
+    let incoming_keys: Vec<&str> = incoming
+        .primary_key_columns()
+        .iter()
+        .map(|c| c.name_lower.as_str())
+        .collect();
+    if reader_keys != incoming_keys {
+        return false;
+    }
+
+    // The same column names and the same types, in any order.
+    for index in 0..reader.column_count() {
+        let Some(column) = reader.get_column(index) else {
+            return false;
+        };
+        match incoming.get_column_by_name(&column.name_lower) {
+            Some(other) if other.data_type == column.data_type => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Error type for [`MVCCEngine::apply_wal_entry_bytes`].
 ///
 /// Distinguishes between "decoding" failures (the bytes are malformed —
@@ -3281,8 +3492,15 @@ pub enum ApplyWalEntryError {
     #[error("WAL entry decode failed: {0}")]
     Decode(String),
     /// The bytes decoded successfully but the underlying apply failed.
+    ///
+    /// The cause is carried **typed**, not as a string, because the consumer
+    /// of this error — the sync adapter — has to be able to tell a schema
+    /// drift from a decode failure from a refused operation, and a string
+    /// that says "WAL entry apply failed: ..." tells it nothing.
+    ///
+    /// See RFC-0978 §The requirements, R9.
     #[error("WAL entry apply failed: {0}")]
-    Apply(String),
+    Apply(crate::core::Error),
 }
 
 /// Monotonic counter for snapshot filename uniqueness.
@@ -3343,7 +3561,7 @@ impl MVCCEngine {
         };
 
         if !self.is_open() {
-            return Err(ApplyWalEntryError::Apply("engine not open".into()));
+            return Err(ApplyWalEntryError::Apply(Error::EngineNotOpen));
         }
 
         if entry.len() < (WAL_HEADER_SIZE as usize) + 4 {
@@ -3412,8 +3630,8 @@ impl MVCCEngine {
             data_portion,
         )
         .map_err(|e| ApplyWalEntryError::Decode(format!("WALEntry::decode failed: {e}")))?;
-        self.apply_wal_entry(wal_entry)
-            .map_err(|e| ApplyWalEntryError::Apply(e.to_string()))
+        self.apply_wal_entry_mode(wal_entry, ApplyMode::Replicated)
+            .map_err(ApplyWalEntryError::Apply)
     }
 
     /// Apply a WAL entry and re-enter it into the local WAL (chain relay support).
@@ -3427,6 +3645,12 @@ impl MVCCEngine {
     /// - The entry MUST be readable via `read_wal_range` after this call returns
     /// - `current_lsn()` MUST advance if the entry's LSN exceeds the current value
     ///
+    /// Both hold only if this call returns `Ok`. A failure to apply the entry
+    /// to the in-memory state, or a failure to write it to the local WAL, is
+    /// returned as an error: the old code logged the WAL failure and returned
+    /// `Ok(())`, which told the peer the entry was durable and readable when
+    /// it was neither.
+    ///
     /// When persistence is disabled (in-memory only), this behaves identically
     /// to `apply_wal_entry_bytes` (no WAL re-entry needed).
     pub fn apply_wal_entry_relay(
@@ -3438,7 +3662,7 @@ impl MVCCEngine {
         };
 
         if !self.is_open() {
-            return Err(ApplyWalEntryError::Apply("engine not open".into()));
+            return Err(ApplyWalEntryError::Apply(Error::EngineNotOpen));
         }
 
         if entry.len() < (WAL_HEADER_SIZE as usize) + 4 {
@@ -3509,8 +3733,11 @@ impl MVCCEngine {
         .map_err(|e| ApplyWalEntryError::Decode(format!("WALEntry::decode failed: {e}")))?;
 
         // Step 1: Apply to in-memory MVCC state (same as apply_wal_entry_bytes)
-        self.apply_wal_entry(wal_entry.clone())
-            .map_err(|e| ApplyWalEntryError::Apply(e.to_string()))?;
+        //
+        // The replicated apply aborts on a failure. A peer that is told an
+        // apply succeeded when it did not will never ask for that entry again.
+        self.apply_wal_entry_mode(wal_entry.clone(), ApplyMode::Replicated)
+            .map_err(ApplyWalEntryError::Apply)?;
 
         // Step 2: Re-enter into local WAL (chain relay support)
         // Only if persistence is enabled. This makes the entry visible to
@@ -3520,14 +3747,19 @@ impl MVCCEngine {
                 // Assign a new local LSN and persist to WAL files.
                 // The entry's original LSN is overwritten by append_entry.
                 if let Err(e) = pm.append_wal_entry(wal_entry) {
-                    // WAL re-entry failure is non-fatal for the in-memory apply,
-                    // but we log it because chain relay will break downstream.
-                    // The in-memory state is still consistent.
-                    tracing::warn!(
-                        error = %e,
-                        original_lsn = lsn,
-                        "WAL re-entry failed: chain relay may not work for downstream peers"
-                    );
+                    // The entry is in memory but not in the log. A peer that
+                    // is told this apply succeeded will believe the entry is
+                    // durable and readable, and neither is true: a crash
+                    // loses it, and no downstream peer will ever be offered
+                    // it. That is reported, not logged.
+                    //
+                    // The in-memory state already holds the entry, so this
+                    // is a partial apply; making the two steps atomic is
+                    // tracked as RFC-0978 defect 20.
+                    return Err(ApplyWalEntryError::Apply(Error::WalAppendFailed(format!(
+                        "the entry is in memory but neither durable nor readable by \
+                             read_wal_range: {e}"
+                    ))));
                 }
             }
         }
@@ -4477,6 +4709,7 @@ impl TransactionEngineOperations for EngineOperations {
 mod tests {
     use super::*;
     use crate::core::{DataType, Row, SchemaBuilder, Value};
+    use crate::storage::mvcc::wal_manager::WALEntry;
 
     #[test]
     fn test_engine_creation() {
@@ -4984,6 +5217,167 @@ mod tests {
                 "All deleted rows should be cleaned by scheduled cleanup"
             );
         }
+
+        engine.close_engine().unwrap();
+    }
+
+    // ── The replicated apply reports what it refused ──────────────────────
+    //
+    // The replicated apply and the crash recovery want opposite things from
+    // the same failure, so they are separate modes. These tests pin the
+    // difference, and pin the fact that the replicated apply says *why* it
+    // refused rather than reporting success.
+    //
+    // See RFC-0978 §The requirements, R7, R8, R9, R16 and R21, and the use
+    // case "A replicated apply that cannot lose a fact".
+
+    /// A WAL entry for a row in `table`, carrying a valid row version.
+    fn insert_entry(table: &str, row_id: i64, values: Vec<Value>) -> WALEntry {
+        let version = RowVersion::new(1, Row::from_values(values));
+        let data = crate::storage::mvcc::persistence::serialize_row_version(&version)
+            .expect("serialize row version");
+        WALEntry::new(1, table.to_string(), row_id, WALOperationType::Insert, data)
+    }
+
+    /// An engine with one table, `users`, holding one row.
+    fn engine_with_users() -> MVCCEngine {
+        let engine = MVCCEngine::in_memory();
+        engine.open_engine().unwrap();
+        let schema = SchemaBuilder::new("users")
+            .column("id", DataType::Integer, false, true)
+            .column("name", DataType::Text, true, false)
+            .build();
+        engine.create_table(schema).unwrap();
+        engine
+    }
+
+    #[test]
+    fn replicated_apply_refuses_a_table_the_reader_lacks() {
+        let engine = MVCCEngine::in_memory();
+        engine.open_engine().unwrap();
+
+        let entry = insert_entry("users", 1, vec![Value::integer(1), Value::text("a")]);
+
+        let err = engine
+            .apply_wal_entry_mode(entry, ApplyMode::Replicated)
+            .expect_err("a replicated apply for a table the reader lacks must be refused");
+
+        match err {
+            Error::WalEntrySchemaDrift { table, .. } => assert_eq!(table, "users"),
+            other => panic!("expected a schema drift, got {other:?}"),
+        }
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn recovery_skips_a_table_the_reader_lacks() {
+        let engine = MVCCEngine::in_memory();
+        engine.open_engine().unwrap();
+
+        let entry = insert_entry("users", 1, vec![Value::integer(1), Value::text("a")]);
+
+        // Recovery is tolerant on purpose: a WAL that references something
+        // this engine does not have is a WAL this engine must get past.
+        engine
+            .apply_wal_entry_mode(entry, ApplyMode::Recovery)
+            .expect("recovery must skip an entry it cannot apply, not abort");
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn replicated_apply_refuses_a_payload_it_cannot_decode() {
+        let engine = engine_with_users();
+
+        let mut entry = insert_entry("users", 1, vec![Value::integer(1), Value::text("a")]);
+        entry.data = b"not a row version".to_vec();
+
+        let err = engine
+            .apply_wal_entry_mode(entry, ApplyMode::Replicated)
+            .expect_err("a replicated apply with an undecodable payload must be refused");
+
+        match err {
+            Error::WalEntryDecode { table, .. } => assert_eq!(table, "users"),
+            other => panic!("expected a decode failure, got {other:?}"),
+        }
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn replicated_apply_refuses_a_name_that_is_not_an_identifier() {
+        let engine = engine_with_users();
+
+        let entry = insert_entry(
+            "../../somewhere/else",
+            1,
+            vec![Value::integer(1), Value::text("a")],
+        );
+
+        let err = engine
+            .apply_wal_entry_mode(entry, ApplyMode::Replicated)
+            .expect_err("a replicated name that is not an identifier must be refused");
+
+        match err {
+            Error::WalEntryInvalidIdentifier { name, .. } => {
+                assert_eq!(name, "../../somewhere/else")
+            }
+            other => panic!("expected an invalid identifier, got {other:?}"),
+        }
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn replicated_apply_accepts_a_commit_entry_with_no_table_name() {
+        // A commit marker carries **no** table name — the format leaves it
+        // empty by design — so the identifier rule has nothing to say about
+        // it. Refusing it would leave the reader's replicated rows invisible,
+        // because the transaction would never be marked committed.
+        let engine = engine_with_users();
+        let entry = WALEntry::new(1, String::new(), 0, WALOperationType::Commit, Vec::new());
+
+        engine
+            .apply_wal_entry_mode(entry, ApplyMode::Replicated)
+            .expect("a commit entry must be applied");
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn replicated_apply_does_not_replace_a_table_the_reader_has() {
+        let engine = engine_with_users();
+
+        // The reader's own copy of the table, with a different schema: the
+        // same name, a different shape.
+        let entry_schema = SchemaBuilder::new("users")
+            .column("id", DataType::Integer, false, true)
+            .column("other", DataType::Text, true, false)
+            .build();
+        let data = MVCCEngine::serialize_schema(&entry_schema);
+        let entry = WALEntry::new(
+            1,
+            "users".to_string(),
+            0,
+            WALOperationType::CreateTable,
+            data,
+        );
+
+        let err = engine
+            .apply_wal_entry_mode(entry, ApplyMode::Replicated)
+            .expect_err("a replicated create-table must not replace the reader's table");
+
+        match err {
+            Error::WalEntrySchemaDrift { table, .. } => assert_eq!(table, "users"),
+            other => panic!("expected a schema drift, got {other:?}"),
+        }
+
+        // The reader's table is still there.
+        assert!(
+            engine.table_exists("users").unwrap(),
+            "the reader's table must survive a replicated create-table"
+        );
 
         engine.close_engine().unwrap();
     }

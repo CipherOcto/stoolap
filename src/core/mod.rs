@@ -25,6 +25,7 @@
 //! - [`Error`] - Error types for all storage operations
 
 pub mod error;
+pub mod identifier;
 pub mod row;
 pub mod row_vec;
 pub mod schema;
@@ -33,6 +34,7 @@ pub mod value;
 
 // Re-export main types for convenience
 pub use error::{Error, Result};
+pub use identifier::{identifier_rejection, is_valid_identifier, MAX_IDENTIFIER_LEN};
 pub use row::Row;
 pub use row_vec::{RowIdVec, RowVec};
 pub use schema::{ForeignKeyConstraint, Schema, SchemaBuilder, SchemaColumn};

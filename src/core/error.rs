@@ -231,6 +231,60 @@ pub enum Error {
     WalNotInitialized,
 
     // =========================================================================
+    // Replicated apply errors
+    //
+    // The replicated apply must be able to say *why* it refused an entry. A
+    // peer that is told "applied" for an entry that was dropped will never
+    // ask for it again, so the refusal has to be reportable and has to name
+    // its cause. These are the causes.
+    //
+    // See RFC-0978 §The requirements, R9.
+    // =========================================================================
+    /// The entry's payload did not decode into a row version.
+    #[error("replicated entry for table '{table}' did not decode: {detail}")]
+    WalEntryDecode { table: String, detail: String },
+
+    /// The reader does not have the table the entry names, or its schema does
+    /// not match the entry's.
+    #[error("replicated entry for table '{table}' does not match this reader: {detail}")]
+    WalEntrySchemaDrift { table: String, detail: String },
+
+    /// The entry's key holds a row that the entry does not supersede.
+    #[error("replicated entry for table '{table}' conflicts with an existing row: {detail}")]
+    WalEntryKeyConflict { table: String, detail: String },
+
+    /// The entry's name is not a valid identifier under the system's naming
+    /// rule.
+    #[error("replicated entry names '{name}', which is not a valid identifier: {reason}")]
+    WalEntryInvalidIdentifier { name: String, reason: String },
+
+    /// The entry asks for an operation that would remove a row this reader
+    /// wrote, or would remove rows from an append-only table.
+    #[error(
+        "replicated entry for table '{table}' asks for '{operation}', which is refused: {detail}"
+    )]
+    WalEntryDestructiveRefused {
+        table: String,
+        operation: String,
+        detail: String,
+    },
+
+    /// The entry's ordering key is at or below the reader's watermark.
+    #[error(
+        "replicated entry ordering key {actual} is not above the applied watermark {expected}"
+    )]
+    WalEntryLsnRegression { expected: u64, actual: u64 },
+
+    /// The entry's integrity check did not verify.
+    #[error("replicated entry failed its integrity check: {0}")]
+    WalEntryIntegrity(String),
+
+    /// The entry could not be written to the local WAL, so it is in memory but
+    /// neither durable nor readable by `read_wal_range`.
+    #[error("replicated entry could not be written to the local WAL: {0}")]
+    WalAppendFailed(String),
+
+    // =========================================================================
     // Database errors
     // =========================================================================
     /// Database is locked by another process

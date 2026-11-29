@@ -44,7 +44,7 @@ use octo_sync::adapter::{DatabaseSyncAdapter, SnapshotSegment as AdapterSegment}
 use octo_sync::error::SyncError;
 use octo_sync::types::{Lsn, MissionId, NodeId, SegmentIndex, TableId};
 
-use crate::storage::mvcc::engine::MVCCEngine;
+use crate::storage::mvcc::engine::{ApplyWalEntryError, MVCCEngine};
 
 /// The StoolapAdapter: implements `DatabaseSyncAdapter` for the Stoolap MVCCEngine.
 ///
@@ -149,6 +149,51 @@ fn compute_table_id(table_name: &str) -> TableId {
     MVCCEngine::compute_table_id(table_name)
 }
 
+/// Map an apply failure onto the trait's error surface.
+///
+/// The trait's error surface is the only channel an apply failure has to the
+/// sync engine, and RFC-0862 §Error Handling names two wire codes for exactly
+/// these failures:
+///
+/// - `E_SYNC_WAL_APPEND_FAIL` — "the engine rejected an applied WAL entry
+///   (schema mismatch, corruption, etc.)"; its recovery is "abort the apply
+///   with a clear error … operator must investigate".
+/// - `E_SYNC_SCHEMA_DRIFT` — "DDL applied out of order or referenced DDL
+///   missing"; its recovery is the same.
+///
+/// **Neither wire code is reachable from a `SyncError` today.** RFC-0862
+/// §Error Model says both are "fired by the engine, not the adapter" and
+/// gives them no `SyncError` variant — but the engine's error has no other
+/// route to the wire, so in practice the two codes cannot be produced at all.
+/// The trait grows the two variants when the `octo-sync` dependency moves past
+/// the commit this fork is pinned to; until then this mapping is the closest
+/// the current trait allows, and it is a single function so that the exact
+/// mapping is a one-line change.
+///
+/// Why not the alternatives: `DecryptionFailed` and `InvalidStateTransition`
+/// map to `E_SYNC_AUTH_FAIL`, which terminates the session and slash-tallies
+/// the peer — an unjust accusation for a peer that sent a well-formed entry
+/// to a reader whose schema does not match it. `CorruptedWalEntry` maps to
+/// `E_SYNC_CORRUPTED_WAL`, which is a slash code for a CRC mismatch, and the
+/// entry did not fail its CRC. `BackendNotReady` maps to
+/// `E_SYNC_RATE_LIMIT`, which is the only remaining signal, and its cost is
+/// that the peer retries a failure that will not resolve.
+///
+/// See RFC-0978 §The requirements, R9.
+fn map_apply_error(err: ApplyWalEntryError) -> SyncError {
+    match err {
+        // The bytes failed to validate. RFC-0862 §Error Handling maps this to
+        // the AEAD-shaped failure at the envelope layer.
+        ApplyWalEntryError::Decode(_) => SyncError::DecryptionFailed,
+        ApplyWalEntryError::Apply(cause) => {
+            // The cause is named in the message, so the reason the apply was
+            // refused survives the trip even though the code cannot yet be
+            // exact.
+            SyncError::BackendNotReady(format!("WAL apply refused: {cause}"))
+        }
+    }
+}
+
 /// Reverse-lookup: find the table name for a given `TableId`.
 ///
 /// Uses a lazy-initialized cache (`table_id_cache`) to avoid O(n) scans
@@ -217,28 +262,19 @@ impl DatabaseSyncAdapter for StoolapAdapter {
     }
 
     fn apply_wal_entry(&self, entry: &[u8]) -> Result<(), SyncError> {
-        // Map ApplyWalEntryError to SyncError per RFC-0862 §Error Handling:
-        // - Decode → DecryptionFailed (bytes failed to validate; analogous
-        //   to an AEAD decryption failure at the envelope layer).
-        // - Apply → BackendNotReady (transient error; the cipherocto sync
-        //   engine retries with backoff).
-        //
         // Use apply_wal_entry_relay (not apply_wal_entry_bytes) to support
         // chain relay topologies (RFC-0862 §4.3.3.1). The relay method:
         // 1. Applies to in-memory MVCC state (same as apply_wal_entry_bytes)
         // 2. Persists to local WAL files (makes entry visible to read_wal_range)
         // 3. Advances current_lsn() (enables downstream peers to detect new entries)
+        //
+        // A failure at any step is reported, not swallowed: the old code
+        // logged a failed WAL re-entry and returned Ok, which told the peer
+        // the entry was durable and readable when it was neither.
         self.engine
             .lock()
             .apply_wal_entry_relay(entry)
-            .map_err(|e| match e {
-                crate::storage::mvcc::engine::ApplyWalEntryError::Decode(_) => {
-                    SyncError::DecryptionFailed
-                }
-                crate::storage::mvcc::engine::ApplyWalEntryError::Apply(msg) => {
-                    SyncError::BackendNotReady(format!("WAL apply failed: {msg}"))
-                }
-            })
+            .map_err(map_apply_error)
     }
     fn read_snapshot_segment(
         &self,
