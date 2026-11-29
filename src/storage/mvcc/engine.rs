@@ -47,9 +47,9 @@ use crate::storage::mvcc::wal_manager::WALOperationType;
 #[cfg(test)]
 use crate::storage::mvcc::VisibilityChecker;
 use crate::storage::mvcc::{
-    AppliedKeys, KeyOutcome, MVCCTable, MvccTransaction, PersistenceManager, PkIndex, RowVersion,
-    TransactionEngineOperations, TransactionRegistry, TransactionVersionStore, VersionStore,
-    INVALID_TRANSACTION_ID,
+    AppliedKeys, InstallOutcome, KeyOutcome, MVCCTable, MvccTransaction, PersistenceManager,
+    PkIndex, RowVersion, TransactionEngineOperations, TransactionRegistry, TransactionVersionStore,
+    VersionStore, INVALID_TRANSACTION_ID,
 };
 use crate::storage::traits::{Engine, Index, Table, Transaction};
 
@@ -1164,14 +1164,108 @@ impl MVCCEngine {
                         return Ok(());
                     }
                 };
-                // Apply the version to the store
-                store.apply_recovered_version(entry.row_id, row_version);
+                // Apply the version to the store.
+                //
+                // The replicated apply installs under the **ordering rule**:
+                // a version that is older than the installed one does not
+                // replace it, and the refusal is reported. A version at the
+                // installed version's key is a replay when the content
+                // matches and a conflict when it does not.
+                //
+                // The recovery path has one writer and its own order, so it
+                // keeps the tolerant install.
+                //
+                // See RFC-0978 §The requirements, R3, R4 and R5.
+                if mode == ApplyMode::Replicated {
+                    let outcome = store.install_replicated_version(
+                        entry.row_id,
+                        row_version,
+                        entry.writer_epoch,
+                        entry.writer_lsn,
+                    );
+                    match outcome {
+                        InstallOutcome::Installed | InstallOutcome::Replay => {}
+                        InstallOutcome::Regression { installed_key } => {
+                            return Err(Error::WalEntryLsnRegression {
+                                expected: installed_key,
+                                actual: entry.writer_lsn,
+                            });
+                        }
+                        InstallOutcome::Conflict {
+                            installed_key,
+                            installed_epoch,
+                        } => {
+                            return Err(Error::WalEntryKeyConflict {
+                                table: table_name,
+                                detail: format!(
+                                    "the entry's key ({epoch}/{key}) and the installed \
+                                     version's key ({installed_epoch}/{installed_key}) are \
+                                     not orderable, or name different content",
+                                    epoch = entry.writer_epoch,
+                                    key = entry.writer_lsn,
+                                    installed_epoch = installed_epoch,
+                                    installed_key = installed_key
+                                ),
+                            });
+                        }
+                    }
+                } else {
+                    store.apply_recovered_version(entry.row_id, row_version);
+                }
             }
             WALOperationType::Delete => {
                 // For deletes, we need to mark the row as deleted
                 let table_name = entry.table_name.to_lowercase();
-                if let Ok(store) = self.get_version_store(&table_name) {
-                    store.mark_deleted(entry.row_id, entry.txn_id);
+                match self.get_version_store(&table_name) {
+                    Ok(store) => {
+                        // The ordering rule applies to a delete too: a delete
+                        // that is older than the installed version must not
+                        // remove the row that version installed.
+                        //
+                        // See RFC-0978 §The requirements, R3.
+                        if mode == ApplyMode::Replicated && entry.writer_lsn != 0 {
+                            if let Some((installed_epoch, installed_key)) =
+                                store.installed_ordering_key(entry.row_id)
+                            {
+                                if installed_key != 0 {
+                                    if installed_epoch != entry.writer_epoch {
+                                        return Err(Error::WalEntryKeyConflict {
+                                            table: table_name,
+                                            detail: format!(
+                                                "the delete's writer epoch ({}) and the installed \
+                                                 version's ({installed_epoch}) are not the same \
+                                                 writer, so neither is older than the other",
+                                                entry.writer_epoch
+                                            ),
+                                        });
+                                    }
+                                    if entry.writer_lsn < installed_key {
+                                        return Err(Error::WalEntryLsnRegression {
+                                            expected: installed_key,
+                                            actual: entry.writer_lsn,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        store.mark_deleted(entry.row_id, entry.txn_id);
+                    }
+                    Err(e) => {
+                        if mode == ApplyMode::Replicated {
+                            // A delete for a table this reader does not have
+                            // is a drift, and it is reported rather than
+                            // dropped.
+                            return Err(Error::WalEntrySchemaDrift {
+                                table: table_name,
+                                detail: e.to_string(),
+                            });
+                        }
+                        tracing::warn!(
+                            table = %table_name,
+                            error = %e,
+                            "recovery: skipping a delete for a table this engine does not have"
+                        );
+                    }
                 }
             }
             WALOperationType::Commit => {
@@ -4353,6 +4447,12 @@ impl EngineOperations {
                     deleted_at_txn_id: if is_deleted { version_txn_id } else { 0 },
                     data: row_data,
                     create_time: 0,
+                    // The key is the WAL entry's, and the entry's key is
+                    // assigned when the entry is appended — after this
+                    // payload is serialized. The **installed** version takes
+                    // its key from the entry that installed it.
+                    ordering_key: 0,
+                    writer_epoch: 0,
                 };
 
                 let op = if is_deleted {
@@ -4544,6 +4644,12 @@ impl TransactionEngineOperations for EngineOperations {
                         deleted_at_txn_id: if is_deleted { version_txn_id } else { 0 },
                         data: row_data,
                         create_time: 0, // Not needed for persistence
+                        // The key is the WAL entry's, and the entry's key is
+                        // assigned when the entry is appended — after this
+                        // payload is serialized. The **installed** version
+                        // takes its key from the entry that installed it.
+                        ordering_key: 0,
+                        writer_epoch: 0,
                     };
 
                     // Determine operation type
@@ -5472,6 +5578,150 @@ mod tests {
         // The watermark does not move over a failure: the peer is told the
         // entry was not applied, and the reader does not claim to hold it.
         assert_eq!(engine.applied_writer_key(7), 0);
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A replicated insert carrying the writer's key and a chosen content.
+    fn keyed_insert(writer_epoch: u64, writer_lsn: u64, row_id: i64, name: &str) -> WALEntry {
+        let mut entry = insert_entry(
+            "users",
+            row_id,
+            vec![Value::integer(row_id), Value::text(name)],
+        );
+        entry.writer_epoch = writer_epoch;
+        entry.writer_lsn = writer_lsn;
+        entry
+    }
+
+    #[test]
+    fn an_older_key_does_not_replace_a_newer_version() {
+        // The write that produced key 3 arrives after the write that
+        // produced key 5. The newer version stays: a row that arrives late
+        // cannot resurrect a fact the writer has already superseded.
+        //
+        // See RFC-0978 §The requirements, R3.
+        let engine = engine_with_users();
+
+        let newer = keyed_insert(7, 5, 1, "newer");
+        engine
+            .apply_wal_entry_bytes(&newer.encode())
+            .expect("the newer entry must be applied");
+
+        let older = keyed_insert(7, 3, 1, "older");
+        let err = engine
+            .apply_wal_entry_bytes(&older.encode())
+            .expect_err("an older key must not replace a newer version");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryLsnRegression { expected, actual }) => {
+                assert_eq!(expected, 5);
+                assert_eq!(actual, 3);
+            }
+            other => panic!("expected a regression, got {other:?}"),
+        }
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_replay_at_the_same_key_is_a_no_op() {
+        // The same write, twice. The content is already installed, so the
+        // second arrival changes nothing.
+        //
+        // See RFC-0978 §The requirements, R4 and R5.
+        let engine = engine_with_users();
+
+        let first = keyed_insert(7, 5, 1, "same");
+        engine
+            .apply_wal_entry_bytes(&first.encode())
+            .expect("the first entry must be applied");
+
+        let second = keyed_insert(7, 5, 1, "same");
+        engine
+            .apply_wal_entry_bytes(&second.encode())
+            .expect("a replay must not be an error");
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn two_contents_at_one_key_are_a_conflict() {
+        // The same key, different content: the writer equivocated. The
+        // reader reports it rather than picking one.
+        //
+        // See RFC-0978 §The requirements, R4, R5 and R20.
+        let engine = engine_with_users();
+
+        let first = keyed_insert(7, 5, 1, "one");
+        engine
+            .apply_wal_entry_bytes(&first.encode())
+            .expect("the first entry must be applied");
+
+        let second = keyed_insert(7, 5, 1, "other");
+        let err = engine
+            .apply_wal_entry_bytes(&second.encode())
+            .expect_err("two contents at one key must be reported");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryKeyConflict { table, .. }) => {
+                assert_eq!(table, "users")
+            }
+            other => panic!("expected a key conflict, got {other:?}"),
+        }
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn an_older_delete_does_not_remove_a_newer_row() {
+        // The ordering rule applies to a delete as well.
+        //
+        // See RFC-0978 §The requirements, R3.
+        let engine = engine_with_users();
+
+        let insert = keyed_insert(7, 5, 1, "here");
+        engine
+            .apply_wal_entry_bytes(&insert.encode())
+            .expect("the insert must be applied");
+
+        let mut delete = WALEntry::new(1, "users".to_string(), 1, WALOperationType::Delete, vec![]);
+        delete.writer_epoch = 7;
+        delete.writer_lsn = 3;
+        let err = engine
+            .apply_wal_entry_bytes(&delete.encode())
+            .expect_err("an older delete must not remove a newer row");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryLsnRegression { expected, actual }) => {
+                assert_eq!(expected, 5);
+                assert_eq!(actual, 3);
+            }
+            other => panic!("expected a regression, got {other:?}"),
+        }
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_delete_for_a_table_the_reader_lacks_is_reported() {
+        // A delete used to be dropped silently when the reader did not have
+        // the table. The peer was told it had been applied.
+        //
+        // See RFC-0978 §The requirements, R9.
+        let engine = MVCCEngine::in_memory();
+        engine.open_engine().unwrap();
+
+        let mut delete = WALEntry::new(1, "users".to_string(), 1, WALOperationType::Delete, vec![]);
+        delete.writer_epoch = 7;
+        delete.writer_lsn = 1;
+
+        let err = engine
+            .apply_wal_entry_bytes(&delete.encode())
+            .expect_err("a delete for a table the reader lacks must be reported");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntrySchemaDrift { table, .. }) => {
+                assert_eq!(table, "users")
+            }
+            other => panic!("expected a schema drift, got {other:?}"),
+        }
 
         engine.close_engine().unwrap();
     }

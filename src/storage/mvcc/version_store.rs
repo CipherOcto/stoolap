@@ -117,6 +117,23 @@ pub struct RowVersion {
     pub data: Row,
     /// Timestamp when this version was created
     pub create_time: i64,
+    /// The **ordering key** of the write that produced this version: the
+    /// writer's LSN. Zero means "no key".
+    ///
+    /// The key is what makes an install ordered. A version that carries an
+    /// older key does not replace a newer one, so a row that arrives late
+    /// cannot resurrect a fact the writer has already superseded.
+    ///
+    /// See RFC-0978 §The requirements, R3.
+    pub ordering_key: u64,
+    /// The writer's **epoch**: the incarnation of the writer that produced
+    /// this version. Zero means "no key".
+    ///
+    /// Two writers' keys are in two different number spaces, so they are only
+    /// comparable within one epoch. A writer rotation starts a new space.
+    ///
+    /// See RFC-0978 §The requirements, R3 and R19.
+    pub writer_epoch: u64,
 }
 
 impl RowVersion {
@@ -127,7 +144,19 @@ impl RowVersion {
             deleted_at_txn_id: 0,
             data,
             create_time: get_fast_timestamp(),
+            ordering_key: 0,
+            writer_epoch: 0,
         }
+    }
+
+    /// A version that carries the writer's ordering key.
+    ///
+    /// The key is the writer's epoch and the writer's LSN: the write's
+    /// position in the writer's order.
+    pub fn with_ordering_key(mut self, writer_epoch: u64, ordering_key: u64) -> Self {
+        self.writer_epoch = writer_epoch;
+        self.ordering_key = ordering_key;
+        self
     }
 
     /// Creates a new row version with a pre-computed timestamp
@@ -139,6 +168,8 @@ impl RowVersion {
             deleted_at_txn_id: 0,
             data,
             create_time,
+            ordering_key: 0,
+            writer_epoch: 0,
         }
     }
 
@@ -149,6 +180,8 @@ impl RowVersion {
             deleted_at_txn_id: txn_id,
             data,
             create_time: get_fast_timestamp(),
+            ordering_key: 0,
+            writer_epoch: 0,
         }
     }
 
@@ -160,6 +193,8 @@ impl RowVersion {
             deleted_at_txn_id: txn_id,
             data,
             create_time,
+            ordering_key: 0,
+            writer_epoch: 0,
         }
     }
 
@@ -167,6 +202,31 @@ impl RowVersion {
     pub fn is_deleted(&self) -> bool {
         self.deleted_at_txn_id != 0
     }
+}
+
+/// What an install of a peer's row version means.
+///
+/// See RFC-0978 §The requirements, R3, R4 and R5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallOutcome {
+    /// The version was newer than the installed one, and replaced it.
+    Installed,
+    /// The content is already installed: a replay, and a no-op.
+    Replay,
+    /// The installed version is newer: the peer's version was refused, and
+    /// the refusal is reported.
+    Regression {
+        /// The ordering key of the version that is installed.
+        installed_key: u64,
+    },
+    /// The same ordering key with a different content, or a key from another
+    /// writer: the reader cannot order these, and reports.
+    Conflict {
+        /// The ordering key of the version that is installed.
+        installed_key: u64,
+        /// The writer epoch of the version that is installed.
+        installed_epoch: u64,
+    },
 }
 
 impl fmt::Debug for RowVersion {
@@ -1138,6 +1198,11 @@ impl VersionStore {
                         // and .txn_id. AS OF queries use get_visible_version_as_of_timestamp()
                         // which goes through CowBTree and has the real create_time.
                         create_time: 0,
+                        // Nor does it store the ordering key, for the same reason.
+                        // The ordering rule reads the key from the version chain,
+                        // never from here — see `install_replicated_version`.
+                        ordering_key: 0,
+                        writer_epoch: 0,
                     });
                 }
             }
@@ -1172,6 +1237,10 @@ impl VersionStore {
                 deleted_at_txn_id: head_deleted_at,
                 data: row,
                 create_time: chain.version.create_time,
+                // The chain holds the key of the write that produced this
+                // version.
+                ordering_key: chain.version.ordering_key,
+                writer_epoch: chain.version.writer_epoch,
             });
         }
 
@@ -4615,6 +4684,91 @@ impl VersionStore {
     /// the version is skipped to avoid duplicate entries in the version chain. This can
     /// occur when snapshot and WAL both contain the same committed data due to race
     /// conditions during snapshot creation.
+    /// The ordering key of the version installed at `row_id`, and the writer
+    /// epoch it came from.
+    ///
+    /// The key is read from the version chain, not from the arena: the arena
+    /// does not store it.
+    pub fn installed_ordering_key(&self, row_id: i64) -> Option<(u64, u64)> {
+        let versions = self.versions.read();
+        let chain = versions.get(row_id)?;
+        Some((chain.version.writer_epoch, chain.version.ordering_key))
+    }
+
+    /// Install a version that a peer sent, under the ordering rule.
+    ///
+    /// The ordering rule: a version whose ordering key is **older** than the
+    /// installed version's does not replace it, and the refusal is reported.
+    /// A version whose key is the installed version's key is a **replay** if
+    /// the content matches and a **conflict** if it does not — two different
+    /// contents at one key is the writer equivocating.
+    ///
+    /// The key is read from the **version chain**, never from the arena: the
+    /// arena does not store it, by design.
+    ///
+    /// `writer_epoch` and `ordering_key` are the **entry's** key, and they are
+    /// the authoritative ones: the payload's own key is advisory, and the
+    /// entry's key is the one the entry was authenticated with.
+    ///
+    /// See RFC-0978 §The requirements, R3, R4 and R5.
+    pub fn install_replicated_version(
+        &self,
+        row_id: i64,
+        mut version: RowVersion,
+        writer_epoch: u64,
+        ordering_key: u64,
+    ) -> InstallOutcome {
+        // The entry's key wins.
+        version.writer_epoch = writer_epoch;
+        version.ordering_key = ordering_key;
+
+        let installed = {
+            let versions = self.versions.read();
+            versions.get(row_id).map(|chain| chain.version.clone())
+        };
+
+        let Some(installed) = installed else {
+            self.apply_recovered_version(row_id, version);
+            return InstallOutcome::Installed;
+        };
+
+        let installed_key = installed.ordering_key;
+
+        // A version with no key is older than any version with one: the
+        // reader's own rows carry no key, and a peer's keyed version
+        // supersedes them.
+        if ordering_key != 0 && installed_key != 0 {
+            if installed.writer_epoch != writer_epoch {
+                // Two writers for one table. Their keys are in two different
+                // number spaces, and neither is older than the other, so
+                // there is no ordering to apply. The reader refuses and
+                // reports rather than picking one.
+                return InstallOutcome::Conflict {
+                    installed_key,
+                    installed_epoch: installed.writer_epoch,
+                };
+            }
+            if ordering_key < installed_key {
+                return InstallOutcome::Regression { installed_key };
+            }
+            if ordering_key == installed_key {
+                let same_content = installed.data == version.data
+                    && installed.is_deleted() == version.is_deleted();
+                return if same_content {
+                    InstallOutcome::Replay
+                } else {
+                    InstallOutcome::Conflict {
+                        installed_key,
+                        installed_epoch: installed.writer_epoch,
+                    }
+                };
+            }
+        }
+
+        self.apply_recovered_version(row_id, version);
+        InstallOutcome::Installed
+    }
+
     pub fn apply_recovered_version(&self, row_id: i64, version: RowVersion) {
         let is_deleted = version.is_deleted();
         let row_data = version.data.clone();
@@ -4696,6 +4850,10 @@ impl VersionStore {
                 .duration_since(crate::common::time_compat::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as i64)
                 .unwrap_or(0),
+            // A local delete carries no ordering key: the key belongs to the
+            // WAL entry, and it is stamped on the installed version.
+            ordering_key: 0,
+            writer_epoch: 0,
         };
         self.add_version(row_id, deleted_version);
 

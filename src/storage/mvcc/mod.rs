@@ -74,7 +74,7 @@ pub use table::MVCCTable;
 pub use timestamp::get_fast_timestamp;
 pub use transaction::{MvccTransaction, TransactionEngineOperations, TransactionState};
 pub use version_store::{
-    clear_version_map_pools, AggregateOp, AggregateResult, RowIndex, RowVersion,
+    clear_version_map_pools, AggregateOp, AggregateResult, InstallOutcome, RowIndex, RowVersion,
     TransactionVersionStore, VersionStore, VisibilityChecker, WriteSetEntry,
 };
 pub use wal_manager::{

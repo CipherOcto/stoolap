@@ -679,15 +679,32 @@ impl Drop for PersistenceManager {
 /// Value: 0x8000000000325652 as little-endian = "RV2\0" + padding + 0x80
 const ROW_VERSION_MAGIC_V2: [u8; 8] = [0x52, 0x56, 0x32, 0x00, 0x00, 0x00, 0x00, 0x80];
 
-/// Serialize a RowVersion to binary format (v2 - without row_id)
+/// Magic bytes for RowVersion format v3: 8 bytes representing a negative i64
 ///
-/// Format v2: magic(8) + txn_id(8) + deleted_at(8) + create_time(8) + values
+/// v3 adds the **ordering key** of the write that produced the version: the
+/// writer's epoch and the writer's LSN. The key is what makes an install
+/// ordered — a version that carries an older key does not replace a newer
+/// one.
+///
+/// Value: 0x8000000000335652 as little-endian = "RV3\0" + padding + 0x80
+const ROW_VERSION_MAGIC_V3: [u8; 8] = [0x52, 0x56, 0x33, 0x00, 0x00, 0x00, 0x00, 0x80];
+
+/// Serialize a RowVersion to binary format (v3 - with the ordering key)
+///
+/// Format v3: magic(8) + txn_id(8) + deleted_at(8) + create_time(8) +
+///            writer_epoch(8) + ordering_key(8) + values
+/// Format v2 (legacy): magic(8) + txn_id(8) + deleted_at(8) + create_time(8) + values
 /// Format v1 (legacy): txn_id(8) + deleted_at(8) + row_id(8) + create_time(8) + values
+///
+/// A version written by a local write carries no key: the key is the WAL
+/// entry's, and the entry's key is assigned when the entry is appended. The
+/// **installed** version takes its key from the entry that installed it, so
+/// the key is always present where the ordering rule needs it.
 pub fn serialize_row_version(version: &RowVersion) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
 
-    // Magic bytes for v2 format
-    buf.extend_from_slice(&ROW_VERSION_MAGIC_V2);
+    // Magic bytes for v3 format
+    buf.extend_from_slice(&ROW_VERSION_MAGIC_V3);
 
     // Transaction ID
     buf.extend_from_slice(&version.txn_id.to_le_bytes());
@@ -697,6 +714,11 @@ pub fn serialize_row_version(version: &RowVersion) -> Result<Vec<u8>> {
 
     // Create time
     buf.extend_from_slice(&version.create_time.to_le_bytes());
+
+    // The writer's epoch, and the writer's LSN: the ordering key of the
+    // write that produced this version. 0 means "no key".
+    buf.extend_from_slice(&version.writer_epoch.to_le_bytes());
+    buf.extend_from_slice(&version.ordering_key.to_le_bytes());
 
     // Data (Row - which is Vec<Value>)
     let values: Vec<&Value> = version.data.iter().collect();
@@ -712,10 +734,19 @@ pub fn serialize_row_version(version: &RowVersion) -> Result<Vec<u8>> {
 
 /// Deserialize a RowVersion from binary format
 ///
-/// Supports both v1 (with row_id) and v2 (without row_id) formats.
-/// v2 format is detected by 8-byte magic that represents a negative i64.
-/// Since v1 starts with txn_id (always positive), there's no collision risk.
+/// Supports v1 (with row_id), v2 (without row_id) and v3 (with the ordering
+/// key) formats. The v2 and v3 formats are detected by an 8-byte magic that
+/// represents a negative i64. Since v1 starts with txn_id (always positive),
+/// there's no collision risk.
+///
+/// A v1 or v2 version carries no ordering key: it decodes with a key of zero,
+/// which means "no key" — the ordering rule has nothing to compare.
 pub fn deserialize_row_version(data: &[u8]) -> Result<RowVersion> {
+    // Check for v3 format (8-byte magic representing negative i64)
+    if data.len() >= 8 && data[0..8] == ROW_VERSION_MAGIC_V3 {
+        return deserialize_row_version_v3(data);
+    }
+
     // Check for v2 format (8-byte magic representing negative i64)
     if data.len() >= 8 && data[0..8] == ROW_VERSION_MAGIC_V2 {
         return deserialize_row_version_v2(data);
@@ -777,10 +808,73 @@ fn deserialize_row_version_v1(data: &[u8]) -> Result<RowVersion> {
         deleted_at_txn_id,
         data: Row::from_values(values),
         create_time,
+        // A v1 or v2 version carries no ordering key.
+        writer_epoch: 0,
+        ordering_key: 0,
     })
 }
 
 /// Deserialize v2 format (without row_id)
+/// Deserialize v3 format (with the ordering key)
+fn deserialize_row_version_v3(data: &[u8]) -> Result<RowVersion> {
+    if data.len() < 48 {
+        return Err(Error::internal("data too short for RowVersion v3"));
+    }
+
+    let mut pos = 8; // Skip 8-byte magic
+
+    // Transaction ID
+    let txn_id = i64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+
+    // Deleted at transaction ID
+    let deleted_at_txn_id = i64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+
+    // Create time
+    let create_time = i64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+
+    // The writer's epoch, and the writer's LSN
+    let writer_epoch = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+
+    let ordering_key = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+
+    // Data (values)
+    if pos + 4 > data.len() {
+        return Err(Error::internal("missing value count"));
+    }
+    let value_count = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+    pos += 4;
+
+    let mut values = Vec::with_capacity(value_count);
+    for _ in 0..value_count {
+        if pos + 4 > data.len() {
+            return Err(Error::internal("missing value length"));
+        }
+        let value_len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+
+        if pos + value_len > data.len() {
+            return Err(Error::internal("missing value data"));
+        }
+        let value = deserialize_value(&data[pos..pos + value_len])?;
+        pos += value_len;
+        values.push(value);
+    }
+
+    Ok(RowVersion {
+        txn_id,
+        deleted_at_txn_id,
+        data: Row::from_values(values),
+        create_time,
+        writer_epoch,
+        ordering_key,
+    })
+}
+
 fn deserialize_row_version_v2(data: &[u8]) -> Result<RowVersion> {
     if data.len() < 32 {
         return Err(Error::internal("data too short for RowVersion v2"));
@@ -828,6 +922,9 @@ fn deserialize_row_version_v2(data: &[u8]) -> Result<RowVersion> {
         deleted_at_txn_id,
         data: Row::from_values(values),
         create_time,
+        // A v1 or v2 version carries no ordering key.
+        writer_epoch: 0,
+        ordering_key: 0,
     })
 }
 
