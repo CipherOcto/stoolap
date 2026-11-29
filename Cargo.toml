@@ -64,10 +64,17 @@ octo-determin = { git = "https://github.com/CipherOcto/cipherocto", branch = "ne
 # `SyncError` variants (`WalAppendFail`, `SchemaDrift`) that map to the wire
 # codes `E_SYNC_WAL_APPEND_FAIL` and `E_SYNC_SCHEMA_DRIFT`, which is what
 # RFC-0862 §Error Handling names for exactly the refusals the replicated apply
-# makes. The lock file still points at the commit before that, so
-# `map_apply_error` in `src/sync_adapter.rs` cannot use them yet; run
-# `cargo update -p octo-sync` once the cipherocto `next` branch carries it, and
-# the mapping becomes exact.
+# makes. `map_apply_error` in `src/sync_adapter.rs` maps onto them exactly.
+#
+# The pin matters for the encoding too. `borsh` is pinned exactly, tree-wide,
+# because the envelope's payload bytes sit inside the signature preimage: a
+# borsh version is wire format, not a dependency. The pin moved from 1.5.0 to
+# 1.6.0 on 2026-11-29 with byte-exact evidence (the phase-1 fixture was
+# written under 1.5.0, is unchanged, and the suite recomputes the same bytes
+# under 1.6.0). Run `cargo update -p octo-sync` after a cipherocto `next`
+# move, and check that the lock still resolves ONE borsh: two borsh
+# versions across the wall means two encodings, and the substrate's bytes
+# stop matching the tree's.
 octo-sync = { git = "https://github.com/CipherOcto/cipherocto", branch = "next", optional = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync"], optional = true }
 
