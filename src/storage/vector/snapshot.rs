@@ -111,7 +111,7 @@ impl VectorSnapshotManager {
         }
 
         // Sort by timestamp (newest first)
-        snapshots.sort_by(|a, b| b.1.created_at.cmp(&a.1.created_at));
+        snapshots.sort_by_key(|b| std::cmp::Reverse(b.1.created_at));
 
         Ok(snapshots)
     }

@@ -3847,7 +3847,7 @@ impl MVCCEngine {
         let mut durable = false;
         // The writer's key, taken before the entry is moved into the append.
         let (writer_epoch, writer_lsn) = (wal_entry.writer_epoch, wal_entry.writer_lsn);
-        if let Some(ref pm) = self.persistence.as_ref().as_ref() {
+        if let Some(pm) = self.persistence.as_ref().as_ref() {
             if pm.is_enabled() {
                 // Assign a new local LSN and persist to WAL files.
                 // The entry's original LSN is overwritten by append_entry.

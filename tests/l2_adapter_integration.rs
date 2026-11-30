@@ -1,3 +1,17 @@
+// Copyright 2025 Stoolap Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 //! L2 Adapter Integration Tests for the Stoolap Data Sync Protocol (RFC-0862 v1.1.0).
 //!
 //! These tests exercise the StoolapAdapter against a real MVCCEngine — no
@@ -41,29 +55,9 @@ fn make_persistent_engine(name: &str) -> (MVCCEngine, TempDir, PathBuf) {
     let tmp = TempDir::new().expect("create temp dir");
     let db_path = tmp.path().join(format!("{name}.db"));
     let config = Config::with_path(db_path.to_string_lossy().into_owned());
-    let mut engine = MVCCEngine::new(config);
+    let engine = MVCCEngine::new(config);
     engine.open_engine().expect("open engine");
     (engine, tmp, db_path)
-}
-
-/// Helper: commit N rows to a table via the Executor. Returns the executor's
-/// engine Arc (so the caller can use it after the executor drops).
-fn commit_rows_returning_engine(table: &str, n: u32) -> (Arc<MVCCEngine>, std::path::PathBuf) {
-    let (engine, _, db_path) = make_persistent_engine(table);
-    let engine_arc = Arc::new(engine);
-    let executor = Executor::new(Arc::clone(&engine_arc));
-    executor
-        .execute(&format!(
-            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, val TEXT)"
-        ))
-        .expect("CREATE TABLE");
-    for i in 0..n {
-        executor
-            .execute(&format!("INSERT INTO {table} VALUES ({i}, 'v{i}')"))
-            .expect("INSERT");
-    }
-    drop(executor);
-    (engine_arc, db_path)
 }
 
 /// Helper: create a wrapped adapter for a given engine.
@@ -149,7 +143,7 @@ fn l2_t2_snapshot_segment_roundtrip() {
 
     // Re-open the engine (this loads schemas + replays WAL).
     let config = Config::with_path(db_path.to_string_lossy().into_owned());
-    let mut writer_engine = MVCCEngine::new(config);
+    let writer_engine = MVCCEngine::new(config);
     writer_engine.open_engine().expect("reopen");
     let writer_arc = Arc::new(writer_engine);
 
@@ -206,7 +200,7 @@ fn l2_t4_regenerate_snapshot_creates_new_file() {
 
     // Re-open (this loads schemas from disk via WAL replay).
     let config = Config::with_path(db_path.to_string_lossy().into_owned());
-    let mut writer_engine = MVCCEngine::new(config);
+    let writer_engine = MVCCEngine::new(config);
     writer_engine.open_engine().expect("reopen");
 
     // Verify the table is loaded.
@@ -265,7 +259,7 @@ fn l2_t6_persistence_reopen_preserves_rows() {
     // Open, create table, insert 100 rows, close.
     {
         let config = Config::with_path(db_path.to_string_lossy().into_owned());
-        let mut engine = MVCCEngine::new(config);
+        let engine = MVCCEngine::new(config);
         engine.open_engine().expect("open");
         let executor = Executor::new(Arc::new(engine));
         executor
@@ -281,7 +275,7 @@ fn l2_t6_persistence_reopen_preserves_rows() {
     // Re-open, verify all 100 rows are present.
     {
         let config = Config::with_path(db_path.to_string_lossy().into_owned());
-        let mut engine = MVCCEngine::new(config);
+        let engine = MVCCEngine::new(config);
         engine.open_engine().expect("reopen");
         let executor = Executor::new(Arc::new(engine));
         let result = executor

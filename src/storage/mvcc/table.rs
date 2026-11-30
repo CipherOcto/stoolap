@@ -1106,11 +1106,11 @@ impl MVCCTable {
                             .unwrap_or("unknown")
                     })
                     .collect();
-                return Err(Error::unique_constraint(
+                Err(Error::unique_constraint(
                     index_name,
                     col_names.join(", "),
                     format!("{:?}", values),
-                ));
+                ))
             })
     }
 

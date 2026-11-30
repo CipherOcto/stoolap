@@ -1361,7 +1361,7 @@ impl Executor {
         // single PK component would match every row sharing that
         // component across distinct other-PK values — a cross-entity
         // side effect. Require full PK match in WHERE for those tables.
-        validate_update_where_references_pk(stmt, &schema)?;
+        validate_update_where_references_pk(stmt, schema)?;
 
         // Pre-compute FK info for UPDATE validation
         // Determine which FK columns are being updated (for parent validation)
@@ -1369,8 +1369,8 @@ impl Executor {
             let col_map = schema.column_index_map();
             let updated_col_indices: Vec<usize> = stmt
                 .updates
-                .iter()
-                .filter_map(|(col_name, _)| {
+                .keys()
+                .filter_map(|col_name| {
                     let col_lower = col_name.to_lowercase();
                     col_map.get(col_lower.as_str()).copied()
                 })
@@ -2515,7 +2515,7 @@ impl Executor {
         };
 
         // Update the row
-        table.update(where_expr.as_deref(), &mut setter)?;
+        table.update(where_expr, &mut setter)?;
 
         Ok(())
     }
