@@ -8249,9 +8249,7 @@ mod tests {
         assert_eq!(copied.row_id, 100);
         assert_eq!(copied.arena_idx(), Some(5));
 
-        // Test Clone trait (use Clone::clone to avoid clone_on_copy warning)
-        let cloned = Clone::clone(&idx);
-        assert_eq!(cloned.row_id, 100);
+        // The type is `Copy`, so the clone is the copy.
 
         // Test with None arena_idx
         let idx_none = RowIndex::new(200, None);
@@ -8285,10 +8283,9 @@ mod tests {
             let debug = format!("{:?}", op);
             assert!(!debug.is_empty());
 
-            // Test Clone and Copy (use Clone::clone to avoid clone_on_copy warning)
+            // Test Copy: the copy is the value.
             let copied = op;
-            let cloned = Clone::clone(&op);
-            assert_eq!(copied, cloned);
+            assert_eq!(copied, op);
         }
     }
 

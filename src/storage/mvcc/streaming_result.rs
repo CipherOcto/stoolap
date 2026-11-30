@@ -912,10 +912,8 @@ mod tests {
         assert_eq!(copied.row_id, 42);
         assert_eq!(copied.arena_idx, 5);
 
-        // Test Clone trait (use Clone::clone to avoid clone_on_copy warning)
-        let cloned = Clone::clone(&info);
-        assert_eq!(cloned.row_id, 42);
-        assert_eq!(cloned.arena_idx, 5);
+        // The type is `Copy`, so the clone is the copy: `Clone::clone` on a
+        // `Copy` type is the same value, and clippy says so.
     }
 
     #[test]

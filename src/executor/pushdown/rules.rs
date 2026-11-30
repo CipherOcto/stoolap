@@ -761,10 +761,9 @@ impl FunctionRule {
         // Convert function arguments to FunctionArg
         let mut args = Vec::with_capacity(func_call.arguments.len());
         for arg in &func_call.arguments {
-            match self.convert_func_arg(arg, ctx) {
-                Some(fa) => args.push(fa),
-                None => return None, // Can't convert argument, bail out
-            }
+            // Can't convert argument, bail out
+            let fa = self.convert_func_arg(arg, ctx)?;
+            args.push(fa);
         }
 
         // Get the comparison value
