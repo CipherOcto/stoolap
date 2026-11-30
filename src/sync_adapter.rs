@@ -57,7 +57,8 @@ use parking_lot::Mutex;
 use octo_sync::adapter::{DatabaseSyncAdapter, SnapshotSegment as AdapterSegment};
 use octo_sync::error::SyncError;
 use octo_sync::types::{
-    Lsn, MissionId, NodeId, SegmentIndex, TableId, WalGap, WalRange, WriterEpoch, WriterState,
+    BatchApplyFailure, BatchApplyOutcome, Lsn, MissionId, NodeId, SegmentIndex, TableId, WalGap,
+    WalRange, WriterEpoch, WriterState,
 };
 
 use crate::storage::mvcc::engine::{ApplyWalEntryError, MVCCEngine};
@@ -423,6 +424,44 @@ impl DatabaseSyncAdapter for StoolapAdapter {
             .apply_wal_entry_relay(entry)
             .map_err(map_apply_error)
     }
+
+    /// Apply a batch of entries, stopping exactly at the first failure.
+    ///
+    /// The batch is applied in the order it is given, and each entry goes
+    /// through the same relay path the single-entry method uses — so it is
+    /// applied to the state, written to this node's own log, and made
+    /// readable to the peers downstream of this one.
+    ///
+    /// The batch stops **exactly** at the first failure: the entries after
+    /// the failing one are not applied, and the failure says how much of the
+    /// batch the reader holds and where the batch stopped. The reader's
+    /// watermark therefore sits at the boundary — the last entry that was
+    /// applied — and not above it, because the entry that failed was not
+    /// applied and the reader does not hold it.
+    ///
+    /// See RFC-0978 §The requirements, R11.
+    fn apply_wal_entries(
+        &self,
+        entries: &[Vec<u8>],
+    ) -> Result<BatchApplyOutcome, BatchApplyFailure> {
+        let engine = self.engine.lock();
+        let mut applied = 0u32;
+        for (index, entry) in entries.iter().enumerate() {
+            if let Err(error) = engine.apply_wal_entry_relay(entry) {
+                // The prefix ends here. The entries after this one are not
+                // applied, and the reader holds exactly what was applied
+                // before the failure.
+                return Err(BatchApplyFailure {
+                    applied,
+                    failed_at: index as u32,
+                    error: map_apply_error(error),
+                });
+            }
+            applied += 1;
+        }
+        Ok(BatchApplyOutcome { applied })
+    }
+
     fn read_snapshot_segment(
         &self,
         table_id: TableId,
@@ -639,6 +678,15 @@ mod tests {
 
     /// A replicated insert of one row, carrying the writer's key.
     fn keyed_insert(writer_epoch: u64, writer_lsn: u64, row_id: i64) -> Vec<u8> {
+        keyed_insert_into("users", writer_epoch, writer_lsn, row_id)
+    }
+
+    /// A replicated insert of one row into a **named** table, carrying the
+    /// writer's key.
+    ///
+    /// The table is named by the caller so that a test can name a table the
+    /// reader does not have.
+    fn keyed_insert_into(table: &str, writer_epoch: u64, writer_lsn: u64, row_id: i64) -> Vec<u8> {
         use crate::core::{Row, Value};
         use crate::storage::mvcc::persistence::serialize_row_version_with_names;
         use crate::storage::mvcc::version_store::RowVersion;
@@ -655,13 +703,7 @@ mod tests {
         let names = vec!["id".to_string(), "name".to_string()];
         let data =
             serialize_row_version_with_names(&version, &names).expect("serialize row version");
-        let mut entry = WALEntry::new(
-            1,
-            "users".to_string(),
-            row_id,
-            WALOperationType::Insert,
-            data,
-        );
+        let mut entry = WALEntry::new(1, table.to_string(), row_id, WALOperationType::Insert, data);
         entry.writer_epoch = writer_epoch;
         entry.writer_lsn = writer_lsn;
         entry.encode()
@@ -892,6 +934,78 @@ mod tests {
         bad_bytes[4] = 99; // wrong version
         let err = adapter.apply_wal_entry(&bad_bytes).unwrap_err();
         assert!(matches!(err, SyncError::DecryptionFailed), "got: {:?}", err);
+    }
+
+    #[test]
+    fn a_batch_stops_at_the_first_failure_and_the_watermark_sits_at_the_boundary() {
+        // Four entries, and the third names a table the reader does not have.
+        // The first two are applied, the third is reported, the fourth is
+        // **not** applied, and the reader's watermark sits at the boundary —
+        // the second entry's writer key and not the third's.
+        //
+        // The batch could also have been applied all-or-nothing. The prefix
+        // form is the one the substrate implements, and it is only honest if
+        // the watermark says where the prefix ends: a watermark above the
+        // failure would advertise an entry the reader does not hold, and
+        // would never ask for it again.
+        //
+        // See RFC-0978 §The requirements, R11.
+        let engine = Arc::new(engine_with_users());
+        let adapter = StoolapAdapter::new(Arc::clone(&engine), mission_id(), node_id());
+
+        let entries = vec![
+            keyed_insert(7, 1, 1),
+            keyed_insert(7, 2, 2),
+            keyed_insert_into("ghosts", 7, 3, 3),
+            keyed_insert(7, 4, 4),
+        ];
+
+        let failure = adapter
+            .apply_wal_entries(&entries)
+            .expect_err("the third entry names a table the reader lacks");
+        assert_eq!(failure.applied, 2, "the first two entries were applied");
+        assert_eq!(
+            failure.failed_at, 2,
+            "the third entry is the one that failed"
+        );
+        assert!(
+            matches!(failure.error, SyncError::SchemaDrift { .. }),
+            "the failure must be distinguishable: got {:?}",
+            failure.error
+        );
+
+        // The two rows that were applied are the reader's rows.
+        let store = engine.get_version_store("users").unwrap();
+        assert_eq!(
+            store.row_count(),
+            2,
+            "the two applied entries are the reader's rows"
+        );
+
+        // The watermark sits **at** the boundary: the second entry's writer
+        // key. Not the third's, which was never applied.
+        assert_eq!(
+            engine.applied_writer_key(7),
+            2,
+            "the watermark must sit at the failure boundary"
+        );
+        assert!(
+            engine.missing_writer_keys(7).contains(&3),
+            "the entry that failed is still to be asked for"
+        );
+    }
+
+    #[test]
+    fn a_batch_that_applies_says_what_it_applied() {
+        let engine = Arc::new(engine_with_users());
+        let adapter = StoolapAdapter::new(Arc::clone(&engine), mission_id(), node_id());
+
+        let entries = vec![keyed_insert(7, 1, 1), keyed_insert(7, 2, 2)];
+        let outcome = adapter
+            .apply_wal_entries(&entries)
+            .expect("the batch must be applied");
+        assert_eq!(outcome.applied, 2);
+        assert_eq!(engine.applied_writer_key(7), 2);
     }
 
     #[test]
