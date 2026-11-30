@@ -243,6 +243,19 @@ fn map_apply_cause(cause: crate::core::Error) -> SyncError {
                 "the entry for table '{table}' asks for '{operation}', which is refused: {detail}"
             ),
         },
+        // The row's authority did not verify: the revoker's signature does
+        // not hold, or the row's content address does not match the bytes
+        // the signature covers.
+        //
+        // This is an authentication failure, and the wire code that names it
+        // already existed. A forged row is not a storage failure and not a
+        // backpressure signal: a retry of it fails the same way, so the peer
+        // must be told it was forged rather than told to slow down.
+        //
+        // See RFC-0978 §The requirements, R18.
+        Error::WalEntryAuthorityInvalid { table, reason } => {
+            SyncError::AuthorityInvalid { table, reason }
+        }
         // The engine's state is not a refusal: the database is not ready to
         // take the entry, and the wire code for that is the backpressure one
         // — the peer retries, and the retry can succeed once the engine is
@@ -786,6 +799,27 @@ mod tests {
                 assert_eq!(actual, 4);
             }
             other => panic!("expected an LSN regression, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_authority_that_does_not_verify_reaches_the_auth_failure_code() {
+        // A forged row is not a storage failure and not a backpressure
+        // signal. It is a signature that does not hold, and the wire code
+        // that names it already existed.
+        //
+        // See RFC-0862 §Error Handling and RFC-0978 §The requirements, R18.
+        let forged = crate::core::Error::WalEntryAuthorityInvalid {
+            table: "revocations".to_string(),
+            reason: "the signature does not verify over the signed bytes".to_string(),
+        };
+        let mapped = map_apply_cause(forged);
+        match mapped {
+            SyncError::AuthorityInvalid { table, reason } => {
+                assert_eq!(table, "revocations");
+                assert!(reason.contains("does not verify"), "got: {reason}");
+            }
+            other => panic!("expected an authority refusal, got {other:?}"),
         }
     }
 

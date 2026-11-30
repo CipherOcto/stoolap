@@ -279,6 +279,12 @@ pub enum Error {
     #[error("replicated entry failed its integrity check: {0}")]
     WalEntryIntegrity(String),
 
+    /// The row's authority did not verify: the signature over the signed
+    /// bytes does not verify, or the content address does not match those
+    /// bytes.
+    #[error("the row's authority for table '{table}' did not verify: {reason}")]
+    WalEntryAuthorityInvalid { table: String, reason: String },
+
     /// The entry could not be written to the local WAL, so it is in memory but
     /// neither durable nor readable by `read_wal_range`.
     #[error("replicated entry could not be written to the local WAL: {0}")]

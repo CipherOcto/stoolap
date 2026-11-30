@@ -76,6 +76,26 @@ octo-determin = { git = "https://github.com/CipherOcto/cipherocto", branch = "ne
 # versions across the wall means two encodings, and the substrate's bytes
 # stop matching the tree's.
 octo-sync = { git = "https://github.com/CipherOcto/cipherocto", branch = "next", optional = true }
+#
+# The row authority's canonical encoding. The substrate verifies a relayed
+# row's authority, and a peer that computed the signed bytes differently
+# would compute a different content address for the same revocation and
+# refuse it — a failure that looks exactly like a forgery. So the encoding
+# has one home, in the cipherocto tree, and the substrate depends on it the
+# way it depends on everything else here: by git.
+#
+# This crate is a leaf — no storage substrate, no ZK library — so depending
+# on it closes no cycle. What it costs is a codec and a signature
+# primitive, which is weight the substrate would otherwise duplicate, and
+# it carries the one definition of the encoding that both sides must agree
+# on.
+#
+# It is NOT optional, and that is deliberate: RFC-0978 R18 says the apply
+# MUST verify the row's authority, and the replicated apply is reachable
+# without the `sync` feature. Making the check conditional on a feature
+# would make the requirement conditional too, and a requirement that can
+# be switched off is not a requirement.
+octo-protocol = { git = "https://github.com/CipherOcto/cipherocto", branch = "next", package = "octo-protocol" }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync"], optional = true }
 
 # Time handling
@@ -159,6 +179,10 @@ criterion = { version = "0.8", features = ["html_reports"] }
 proptest = "1.4"
 tempfile = "3.9"
 dhat = "0.3"
+# Hex decoding for the byte-exact fixtures the two trees share (RFC-0978 R18).
+# The `hex` crate above is optional and only carried by the `zk` feature; the
+# authority fixture is checked in every build, so the test needs it always.
+hex = "0.4"
 
 [features]
 default = ["cli", "parallel", "vector"]

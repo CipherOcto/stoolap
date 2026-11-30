@@ -1177,6 +1177,26 @@ impl MVCCEngine {
                 //
                 // See RFC-0978 §The requirements, R3, R4 and R5.
                 if mode == ApplyMode::Replicated {
+                    // The row's **authority** is checked before it is
+                    // installed, not after. A row that reaches a peer through
+                    // the log is a row whose authority is untested, and an
+                    // installed row is a fact the peer now holds: a check
+                    // that came after the install would be a check that came
+                    // too late.
+                    //
+                    // The check itself lives in the cipherocto tree, and the
+                    // substrate reaches it by git. The substrate does not
+                    // need to know what a revocation is for the check to be
+                    // meaningful.
+                    //
+                    // See RFC-0978 §The requirements, R18.
+                    let schema = store.schema();
+                    crate::storage::mvcc::row_authority::verify_row_authority(
+                        &schema,
+                        &row_version.data,
+                        &table_name,
+                    )?;
+
                     let outcome = store.install_replicated_version(
                         entry.row_id,
                         row_version,
@@ -5519,6 +5539,99 @@ mod tests {
             .build();
         engine.create_table(schema).unwrap();
         engine
+    }
+
+    /// An engine with one table, `revocations`, whose authority column cannot
+    /// be empty.
+    fn engine_with_revocations() -> MVCCEngine {
+        let engine = MVCCEngine::in_memory();
+        engine.open_engine().unwrap();
+        let schema = SchemaBuilder::new("revocations")
+            .column("cap_root_hash", DataType::Blob, false, true)
+            .column(
+                crate::storage::mvcc::row_authority::AUTHORITY_COLUMN,
+                DataType::Blob,
+                false,
+                false,
+            )
+            .build();
+        engine.create_table(schema).unwrap();
+        engine
+    }
+
+    #[test]
+    fn a_replicated_row_whose_authority_does_not_verify_is_refused() {
+        // The authority is checked before the install, not after: an
+        // installed row is a fact the peer holds, and a check that came
+        // after the install came too late.
+        //
+        // See RFC-0978 §The requirements, R18.
+        let engine = engine_with_revocations();
+
+        let mut forged = octo_protocol::revocation::REVOCATION_TV_FIXTURE.to_vec();
+        forged[0] ^= 0xff;
+
+        let entry = insert_entry(
+            "revocations",
+            1,
+            vec![Value::blob(vec![7u8; 32]), Value::blob(forged)],
+        );
+
+        let err = engine
+            .apply_wal_entry_mode(entry, ApplyMode::Replicated)
+            .expect_err("a row whose authority does not verify must be refused");
+
+        match err {
+            Error::WalEntryAuthorityInvalid { table, reason } => {
+                assert_eq!(table, "revocations");
+                assert!(!reason.is_empty(), "the refusal must name the cause");
+            }
+            other => panic!("expected an authority refusal, got {other:?}"),
+        }
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_replicated_row_carrying_a_verified_authority_is_applied() {
+        // The other half: a row whose authority verifies is applied, and the
+        // check does not refuse it for any other reason.
+        let engine = engine_with_revocations();
+
+        let entry = insert_entry(
+            "revocations",
+            1,
+            vec![
+                Value::blob(vec![7u8; 32]),
+                Value::blob(octo_protocol::revocation::REVOCATION_TV_FIXTURE.to_vec()),
+            ],
+        );
+
+        engine
+            .apply_wal_entry_mode(entry, ApplyMode::Replicated)
+            .expect("a row whose authority verifies must be applied");
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_replicated_row_that_drops_its_authority_is_refused() {
+        // The table says every row has an authority. A row that arrives
+        // without one is claiming something the table does not allow.
+        let engine = engine_with_revocations();
+
+        let entry = insert_entry("revocations", 1, vec![Value::blob(vec![7u8; 32])]);
+
+        let err = engine
+            .apply_wal_entry_mode(entry, ApplyMode::Replicated)
+            .expect_err("a row that drops its authority must be refused");
+
+        match err {
+            Error::WalEntryAuthorityInvalid { table, .. } => assert_eq!(table, "revocations"),
+            other => panic!("expected an authority refusal, got {other:?}"),
+        }
+
+        engine.close_engine().unwrap();
     }
 
     #[test]

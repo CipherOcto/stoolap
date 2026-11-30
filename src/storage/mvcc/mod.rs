@@ -41,6 +41,7 @@ pub mod engine;
 pub mod file_lock;
 pub mod persistence;
 pub mod registry;
+pub mod row_authority;
 pub mod scanner;
 pub mod snapshot;
 pub mod streaming_result;

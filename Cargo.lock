@@ -1371,6 +1371,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
 dependencies = [
  "pkcs8",
+ "serde",
  "signature",
 ]
 
@@ -2001,6 +2002,15 @@ dependencies = [
  "tokio",
  "ureq",
  "windows-sys 0.60.2",
+]
+
+[[package]]
+name = "hkdf"
+version = "0.12.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
+dependencies = [
+ "hmac",
 ]
 
 [[package]]
@@ -2866,9 +2876,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "octo-algo-ed25519"
+version = "0.1.0"
+source = "git+https://github.com/CipherOcto/cipherocto?branch=next#743a4f22d9bc2df59806ac72771068798e7318e1"
+dependencies = [
+ "ed25519-dalek",
+ "octo-ident",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "octo-determin"
 version = "0.1.0"
-source = "git+https://github.com/CipherOcto/cipherocto?branch=next#93ba1f1a9f88717330d0cd2ab6f3840a7a2425b0"
+source = "git+https://github.com/CipherOcto/cipherocto?branch=next#743a4f22d9bc2df59806ac72771068798e7318e1"
 dependencies = [
  "blake3",
  "borsh",
@@ -2884,7 +2904,7 @@ dependencies = [
 [[package]]
 name = "octo-ident"
 version = "0.1.0"
-source = "git+https://github.com/CipherOcto/cipherocto?branch=next#93ba1f1a9f88717330d0cd2ab6f3840a7a2425b0"
+source = "git+https://github.com/CipherOcto/cipherocto?branch=next#743a4f22d9bc2df59806ac72771068798e7318e1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2898,9 +2918,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "octo-protocol"
+version = "0.1.0"
+source = "git+https://github.com/CipherOcto/cipherocto?branch=next#743a4f22d9bc2df59806ac72771068798e7318e1"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "borsh",
+ "bs58",
+ "ed25519-dalek",
+ "hkdf",
+ "octo-algo-ed25519",
+ "octo-ident",
+ "parking_lot",
+ "serde",
+ "sha2",
+ "subtle",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "octo-sync"
 version = "0.1.0"
-source = "git+https://github.com/CipherOcto/cipherocto?branch=next#93ba1f1a9f88717330d0cd2ab6f3840a7a2425b0"
+source = "git+https://github.com/CipherOcto/cipherocto?branch=next#743a4f22d9bc2df59806ac72771068798e7318e1"
 dependencies = [
  "async-trait",
  "blake3",
@@ -4132,6 +4172,7 @@ dependencies = [
  "memmap2",
  "mimalloc",
  "octo-determin",
+ "octo-protocol",
  "octo-sync",
  "ordered-float",
  "parking_lot",
