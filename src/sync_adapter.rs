@@ -56,7 +56,9 @@ use parking_lot::Mutex;
 
 use octo_sync::adapter::{DatabaseSyncAdapter, SnapshotSegment as AdapterSegment};
 use octo_sync::error::SyncError;
-use octo_sync::types::{Lsn, MissionId, NodeId, SegmentIndex, TableId, WalGap, WalRange};
+use octo_sync::types::{
+    Lsn, MissionId, NodeId, SegmentIndex, TableId, WalGap, WalRange, WriterEpoch, WriterState,
+};
 
 use crate::storage::mvcc::engine::{ApplyWalEntryError, MVCCEngine};
 
@@ -381,6 +383,31 @@ impl DatabaseSyncAdapter for StoolapAdapter {
         Ok(self.engine.lock().current_wal_lsn())
     }
 
+    fn held_writer_state(
+        &self,
+        writer_epoch: WriterEpoch,
+    ) -> Result<Option<WriterState>, SyncError> {
+        // The substrate's own statement, in the substrate's own terms. The
+        // adapter does not decide what the reader holds — it reports what
+        // the engine knows, which is the last contiguous writer key applied
+        // and whether that hold is unbroken.
+        //
+        // The two claims travel together: a reader that reported only the
+        // cut would let a peer read it as completeness, when a hole above
+        // the cut means the reader's state is torn.
+        //
+        // See RFC-0978 §The requirements, R10 and R17.
+        Ok(self
+            .engine
+            .lock()
+            .held_writer_state(writer_epoch)
+            .map(|state| WriterState {
+                writer_epoch,
+                held_lsn: state.held_lsn,
+                holds_state: state.holds_state,
+            }))
+    }
+
     fn apply_wal_entry(&self, entry: &[u8]) -> Result<(), SyncError> {
         // Use apply_wal_entry_relay (not apply_wal_entry_bytes) to support
         // chain relay topologies (RFC-0862 §4.3.3.1). The relay method:
@@ -596,6 +623,44 @@ mod tests {
     use crate::storage::mvcc::engine::MVCCEngine;
     use crate::storage::mvcc::wal_manager::WAL_ENTRY_MAGIC;
 
+    /// An engine with one table, `users`, so a replicated entry has somewhere
+    /// to land.
+    fn engine_with_users() -> MVCCEngine {
+        use crate::core::{DataType, SchemaBuilder};
+        let engine = MVCCEngine::in_memory();
+        engine.open_engine().unwrap();
+        let schema = SchemaBuilder::new("users")
+            .column("id", DataType::Integer, false, true)
+            .column("name", DataType::Text, true, false)
+            .build();
+        engine.create_table(schema).unwrap();
+        engine
+    }
+
+    /// A replicated insert of one row, carrying the writer's key.
+    fn keyed_insert(writer_epoch: u64, writer_lsn: u64, row_id: i64) -> Vec<u8> {
+        use crate::core::{Row, Value};
+        use crate::storage::mvcc::persistence::serialize_row_version;
+        use crate::storage::mvcc::version_store::RowVersion;
+        use crate::storage::mvcc::wal_manager::{WALEntry, WALOperationType};
+
+        let version = RowVersion::new(
+            1,
+            Row::from_values(vec![Value::integer(row_id), Value::text("a")]),
+        );
+        let data = serialize_row_version(&version).expect("serialize row version");
+        let mut entry = WALEntry::new(
+            1,
+            "users".to_string(),
+            row_id,
+            WALOperationType::Insert,
+            data,
+        );
+        entry.writer_epoch = writer_epoch;
+        entry.writer_lsn = writer_lsn;
+        entry.encode()
+    }
+
     fn mission_id() -> MissionId {
         let mut m = [0u8; 32];
         m[0] = 0xAB;
@@ -642,6 +707,62 @@ mod tests {
         let engine = Arc::new(MVCCEngine::in_memory());
         let adapter = StoolapAdapter::new(Arc::clone(&engine), mission_id(), node_id());
         assert_eq!(adapter.current_lsn().unwrap(), 0);
+    }
+
+    #[test]
+    fn the_reader_states_which_writer_lsn_it_holds() {
+        // The accessor as the trait sees it: the reader's own statement of
+        // what it holds of a writer, in two claims that are not the same
+        // claim.
+        //
+        // A writer the reader has never seen is `None` — the reader holds
+        // nothing of it, which is a different statement from holding a cut
+        // of it. A reader with a hole reports the cut **below** the hole and
+        // says its hold is not unbroken, so a peer cannot read the cut as
+        // completeness.
+        //
+        // See RFC-0978 §The requirements, R10 and R17.
+        let engine = Arc::new(engine_with_users());
+        let adapter = StoolapAdapter::new(Arc::clone(&engine), mission_id(), node_id());
+
+        assert!(
+            adapter.held_writer_state(9).unwrap().is_none(),
+            "a writer the reader has never seen is held not at all"
+        );
+
+        adapter
+            .apply_wal_entry(&keyed_insert(7, 1, 1))
+            .expect("the first entry must be applied");
+        // The writer's second entry never arrives; the third does.
+        adapter
+            .apply_wal_entry(&keyed_insert(7, 3, 3))
+            .expect("the third entry must be applied");
+
+        let state = adapter
+            .held_writer_state(7)
+            .unwrap()
+            .expect("the reader holds a cut of this writer");
+        assert_eq!(state.writer_epoch, 7);
+        assert_eq!(state.held_lsn, 1, "the cut is below the hole");
+        assert!(
+            !state.holds_state,
+            "a reader with a hole above its cut must not claim to hold the state"
+        );
+
+        // And once the hole is filled, the hold is unbroken and says so.
+        adapter
+            .apply_wal_entry(&keyed_insert(7, 2, 2))
+            .expect("the second entry must be applied");
+
+        let state = adapter
+            .held_writer_state(7)
+            .unwrap()
+            .expect("the reader holds this writer");
+        assert_eq!(state.held_lsn, 3);
+        assert!(
+            state.holds_state,
+            "a reader whose run is unbroken does hold the state"
+        );
     }
 
     #[test]

@@ -47,7 +47,7 @@ use crate::storage::mvcc::wal_manager::WALOperationType;
 #[cfg(test)]
 use crate::storage::mvcc::VisibilityChecker;
 use crate::storage::mvcc::{
-    AppliedKeys, InstallOutcome, KeyOutcome, LogGap, MVCCTable, MvccTransaction,
+    AppliedKeys, HeldWriterState, InstallOutcome, KeyOutcome, LogGap, MVCCTable, MvccTransaction,
     PersistenceManager, PkIndex, RowVersion, TransactionEngineOperations, TransactionRegistry,
     TransactionVersionStore, VersionStore, INVALID_TRANSACTION_ID,
 };
@@ -4017,6 +4017,23 @@ impl MVCCEngine {
             .is_contiguous(writer_epoch)
     }
 
+    /// The reader's statement of what it holds of one writer.
+    ///
+    /// `None` means the reader holds nothing of that writer at all. That is
+    /// a different statement from holding a cut of it: the first is an
+    /// empty reader, the second is a reader that has a hole.
+    ///
+    /// The statement says the last **contiguous** writer key applied — the
+    /// cut the reader can honestly claim — and whether its hold of the
+    /// writer's state is unbroken. A hole sits **above** the cut, so a
+    /// reader that applied an entry past a hole holds a torn state, and says
+    /// so rather than letting a peer read the cut as completeness.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R17.
+    pub fn held_writer_state(&self, writer_epoch: u64) -> Option<HeldWriterState> {
+        self.applied_keys.lock().unwrap().held_state(writer_epoch)
+    }
+
     /// Return the current WAL LSN (highest committed LSN).
     /// Returns 0 if persistence is disabled (in-memory only).
     /// This is the public API for `DatabaseSyncAdapter::current_lsn`.
@@ -5919,6 +5936,61 @@ mod tests {
         assert_eq!(engine.applied_writer_key(7), 1);
         assert!(!engine.holds_writer_state(7));
         assert_eq!(engine.missing_writer_keys(7), vec![2]);
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn the_reader_states_which_writer_lsn_it_holds() {
+        // The reader's own statement, in the reader's own terms: the last
+        // contiguous writer key applied, and whether that hold of the
+        // writer's state is unbroken.
+        //
+        // The two claims are not the same claim. A reader with a hole sits
+        // **below** it — the cut it holds, plus a fragment above it — and a
+        // peer that read the cut alone would take that for completeness.
+        //
+        // See RFC-0978 §The requirements, R10 and R17.
+        let engine = engine_with_users();
+
+        // A writer the reader has never seen: the reader holds nothing of
+        // it, which is a different statement from holding a cut of it.
+        assert!(engine.held_writer_state(9).is_none());
+
+        let first = keyed_insert_entry(7, 1, 1);
+        engine
+            .apply_wal_entry_bytes(&first.encode())
+            .expect("the first entry must be applied");
+
+        // The writer's second entry never arrives; the third does.
+        let third = keyed_insert_entry(7, 3, 3);
+        engine
+            .apply_wal_entry_bytes(&third.encode())
+            .expect("the third entry must be applied");
+
+        let state = engine
+            .held_writer_state(7)
+            .expect("the reader holds a cut of this writer");
+        assert_eq!(state.held_lsn, 1, "the cut is below the hole");
+        assert!(
+            !state.holds_state,
+            "a reader with a hole above its cut must not claim to hold the state"
+        );
+
+        // And once the hole is filled, the hold is unbroken and says so.
+        let second = keyed_insert_entry(7, 2, 2);
+        engine
+            .apply_wal_entry_bytes(&second.encode())
+            .expect("the second entry must be applied");
+
+        let state = engine
+            .held_writer_state(7)
+            .expect("the reader holds this writer");
+        assert_eq!(state.held_lsn, 3);
+        assert!(
+            state.holds_state,
+            "a reader whose run is unbroken does hold the state"
+        );
 
         engine.close_engine().unwrap();
     }

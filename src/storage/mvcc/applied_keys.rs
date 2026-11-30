@@ -192,6 +192,55 @@ impl AppliedKeys {
             .map(|m| m.is_empty())
             .unwrap_or(true)
     }
+
+    /// The reader's statement of what it holds of one writer.
+    ///
+    /// `None` means the reader holds nothing of that writer at all: it has
+    /// never seen an entry from it and never had a snapshot at a cut of it.
+    /// That is a different statement from holding a **cut** of the writer's
+    /// state, and the difference matters.
+    ///
+    /// The statement says two things that are not the same thing:
+    ///
+    /// - `held_lsn` — the last **contiguous** writer key applied. This is the
+    ///   cut the reader can honestly claim; it does not advance over a hole,
+    ///   so a reader with a hole states a cut **below** it.
+    /// - `holds_state` — whether the reader's hold of the writer's state is
+    ///   **unbroken**. A hole always sits **above** the cut, so a reader
+    ///   that applied an entry past a hole holds a torn state: the cut below
+    ///   the hole, plus a fragment above it. A peer that read the cut alone
+    ///   would take that for completeness.
+    ///
+    /// The run is scoped to the epoch's **base** — the cut a snapshot
+    /// installed, or the first entry the reader applied. The keys below the
+    /// base are not missing: a reader that joined a writer's stream partway
+    /// through does not hold them and must not ask for them.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R17.
+    pub fn held_state(&self, epoch: u64) -> Option<HeldWriterState> {
+        // No base means no run: the reader holds nothing of this writer.
+        self.base.get(&epoch)?;
+        Some(HeldWriterState {
+            held_lsn: self.watermark(epoch),
+            holds_state: self.is_contiguous(epoch),
+        })
+    }
+}
+
+/// What the reader holds of one writer.
+///
+/// This is the substrate's own statement, and it is the substrate's half of
+/// RFC-0978 R17: the reader says which writer LSN it holds, and whether its
+/// hold of the writer's state is unbroken.
+///
+/// See RFC-0978 §The requirements, R10 and R17.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeldWriterState {
+    /// The last **contiguous** writer key applied. The cut the reader can
+    /// honestly claim.
+    pub held_lsn: u64,
+    /// Whether the reader's hold of the writer's state is unbroken.
+    pub holds_state: bool,
 }
 
 #[cfg(test)]

@@ -60,7 +60,7 @@ pub use crate::storage::index::{
 };
 
 // Re-export main types
-pub use applied_keys::{AppliedKeys, KeyOutcome};
+pub use applied_keys::{AppliedKeys, HeldWriterState, KeyOutcome};
 pub use engine::{CleanupHandle, MVCCEngine};
 pub use persistence::{
     deserialize_row_version, deserialize_value, serialize_row_version, serialize_value,
