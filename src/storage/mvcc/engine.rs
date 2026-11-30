@@ -1317,6 +1317,25 @@ impl MVCCEngine {
                     }
                 }
 
+                // The row is addressed by its **key**, not by the entry's
+                // row id.
+                //
+                // The reader's catalog says which columns are the key, the
+                // mapped row says what they hold, and the key index says
+                // which row holds them. An entry that names a row the reader
+                // already holds — under a row id of its own — lands on the
+                // row the reader holds, and the two entries are two versions
+                // of one row rather than two rows under one key.
+                //
+                // The reader's row ids are its own: R1 is about how the
+                // apply **finds** the row, not about how the reader numbers
+                // it.
+                //
+                // See RFC-0978 §The requirements, R1 and R6.
+                let target_row_id = store
+                    .row_at_row_key(&row_version.data)
+                    .unwrap_or(entry.row_id);
+
                 // Apply the version to the store.
                 //
                 // The replicated apply installs under the **ordering rule**:
@@ -1384,12 +1403,12 @@ impl MVCCEngine {
                         .watermark(entry.writer_epoch);
                     if entry.writer_lsn != 0 && entry.writer_lsn <= watermark {
                         let at_the_installed_key = matches!(
-                            store.installed_ordering_key(entry.row_id),
+                            store.installed_ordering_key(target_row_id),
                             Some((epoch, key))
                                 if epoch == entry.writer_epoch && key == entry.writer_lsn
                         );
                         if !at_the_installed_key {
-                            if !store.holds_content(entry.row_id, &row_version) {
+                            if !store.holds_content(target_row_id, &row_version) {
                                 return Err(Error::WalEntryLsnRegression {
                                     expected: watermark,
                                     actual: entry.writer_lsn,
@@ -1403,7 +1422,7 @@ impl MVCCEngine {
                     }
 
                     let outcome = store.install_replicated_version(
-                        entry.row_id,
+                        target_row_id,
                         row_version,
                         entry.writer_epoch,
                         entry.writer_lsn,
@@ -1462,7 +1481,7 @@ impl MVCCEngine {
                     } else {
                         RowOrigin::Local
                     };
-                    store.apply_recovered_version(entry.row_id, row_version);
+                    store.apply_recovered_version(target_row_id, row_version);
                 }
             }
             WALOperationType::Delete => {
@@ -1471,6 +1490,37 @@ impl MVCCEngine {
                 match self.get_version_store(&table_name) {
                     Ok(store) => {
                         if mode == ApplyMode::Replicated {
+                            // The row is addressed by its **key**, not by the
+                            // entry's row id.
+                            //
+                            // A delete entry's payload is the row version of
+                            // the row it removes, so it carries the row's
+                            // values — and the key among them. The reader's
+                            // catalog says which columns are the key, and
+                            // the key index says which row holds them.
+                            //
+                            // A payload with no names cannot be mapped, and a
+                            // delete that cannot be mapped is addressed by
+                            // the entry's row id: the recovery path, where
+                            // that row id is the reader's own.
+                            //
+                            // See RFC-0978 §The requirements, R1.
+                            let target_row_id = match deserialize_row_payload(&entry.data) {
+                                Ok(decoded) => match decoded.column_names {
+                                    Some(ref names) => {
+                                        let mut version = decoded.version;
+                                        version.data = map_row_by_name(
+                                            store.schema().as_ref(),
+                                            names,
+                                            &version.data,
+                                        );
+                                        store.row_at_row_key(&version.data).unwrap_or(entry.row_id)
+                                    }
+                                    None => entry.row_id,
+                                },
+                                Err(_) => entry.row_id,
+                            };
+
                             // An **append-only** table refuses the delete
                             // outright: its rows are only ever inserted,
                             // and no peer's delete may clear one.
@@ -1499,14 +1549,14 @@ impl MVCCEngine {
                             // it was.
                             //
                             // See RFC-0978 §The requirements, R12.
-                            if store.holds_reader_written_row(entry.row_id) {
+                            if store.holds_reader_written_row(target_row_id) {
                                 return Err(Error::WalEntryDestructiveRefused {
                                     table: table_name,
                                     operation: "Delete".to_string(),
                                     detail: format!(
                                         "the row was written by this reader, and a replicated \
                                          delete may not remove it (row {})",
-                                        entry.row_id
+                                        target_row_id
                                     ),
                                 });
                             }
@@ -1533,13 +1583,13 @@ impl MVCCEngine {
                                     // below, and this check must not take
                                     // that away.
                                     let at_the_installed_key = matches!(
-                                        store.installed_ordering_key(entry.row_id),
+                                        store.installed_ordering_key(target_row_id),
                                         Some((epoch, key))
                                             if epoch == entry.writer_epoch
                                                 && key == entry.writer_lsn
                                     );
                                     if !at_the_installed_key {
-                                        if !store.is_deleted(entry.row_id) {
+                                        if !store.is_deleted(target_row_id) {
                                             return Err(Error::WalEntryLsnRegression {
                                                 expected: watermark,
                                                 actual: entry.writer_lsn,
@@ -1566,7 +1616,7 @@ impl MVCCEngine {
                             //
                             // See RFC-0978 §The requirements, R3 and R12.
                             let outcome = store.install_replicated_delete(
-                                entry.row_id,
+                                target_row_id,
                                 entry.txn_id,
                                 entry.writer_epoch,
                                 entry.writer_lsn,
@@ -7158,6 +7208,142 @@ mod tests {
             }
             other => panic!("the refusal must name the cause: {other:?}"),
         }
+
+        engine.close_engine().unwrap();
+    }
+
+    /// An engine with one table, `users`, whose **key is a text column**.
+    ///
+    /// The key matters: with an integer primary key the fork's row id fast
+    /// path makes the key and the row id the same thing, and the defect the
+    /// contract is about is invisible. A text key is where the row id and
+    /// the key are two different things, which is the condition the
+    /// contract is about.
+    fn engine_with_text_key_users() -> MVCCEngine {
+        let engine = MVCCEngine::in_memory();
+        engine.open_engine().unwrap();
+        let schema = SchemaBuilder::new("users")
+            .column("name", DataType::Text, false, true)
+            .column("age", DataType::Integer, true, false)
+            .build();
+        engine.create_table(schema).unwrap();
+        engine
+    }
+
+    /// The text-keyed table's columns.
+    const TEXT_KEY_COLUMNS: [&str; 2] = ["name", "age"];
+
+    /// A peer's write of a row in the text-keyed table.
+    fn text_key_insert(row_id: i64, name: &str, age: i64) -> WALEntry {
+        insert_entry(
+            "users",
+            &TEXT_KEY_COLUMNS,
+            row_id,
+            vec![Value::text(name), Value::integer(age)],
+        )
+    }
+
+    /// A peer's delete of a row in the text-keyed table.
+    ///
+    /// The payload is the row version of the row it removes, so it carries
+    /// the row's values — and the key among them.
+    fn text_key_delete(row_id: i64, name: &str, age: i64) -> WALEntry {
+        let version = RowVersion::new(
+            1,
+            Row::from_values(vec![Value::text(name), Value::integer(age)]),
+        );
+        let names: Vec<String> = TEXT_KEY_COLUMNS.iter().map(|n| n.to_string()).collect();
+        let data =
+            crate::storage::mvcc::persistence::serialize_row_version_with_names(&version, &names)
+                .expect("serialize row version");
+        WALEntry::new(
+            1,
+            "users".to_string(),
+            row_id,
+            WALOperationType::Delete,
+            data,
+        )
+    }
+
+    #[test]
+    fn a_replicated_row_lands_on_the_row_its_key_names() {
+        // Two entries name the same key under **different row ids**. The
+        // reader holds one row under that key, and the second entry is a
+        // second version of it — not a second row.
+        //
+        // Addressing the row by the entry's row id would have made two rows
+        // under one key, and the reader would have served both.
+        //
+        // See RFC-0978 §The requirements, R1 and R6.
+        let engine = engine_with_text_key_users();
+
+        let mut first = text_key_insert(1, "a", 1);
+        first.writer_epoch = 7;
+        first.writer_lsn = 1;
+        engine
+            .apply_wal_entry_bytes(&first.encode())
+            .expect("the first row must be applied");
+
+        // The same key, a different row id, and a later write.
+        let mut second = text_key_insert(7, "a", 2);
+        second.writer_epoch = 7;
+        second.writer_lsn = 2;
+        engine
+            .apply_wal_entry_bytes(&second.encode())
+            .expect("the second write must be applied");
+
+        let store = engine.get_version_store("users").unwrap();
+        assert_eq!(
+            store.row_count(),
+            1,
+            "the reader must hold one row under the key, not two"
+        );
+        assert_eq!(
+            store.row_at_key(&[Value::text("a")]),
+            Some(1),
+            "the key must name the row the reader holds"
+        );
+        let expected = RowVersion::new(
+            1,
+            Row::from_values(vec![Value::text("a"), Value::integer(2)]),
+        );
+        assert!(
+            store.holds_content(1, &expected),
+            "the row must hold the newer content"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_replicated_delete_removes_the_row_its_key_names() {
+        // The delete names a row id the reader does not use, and the row's
+        // key says which row it means. The reader removes the row it holds.
+        //
+        // See RFC-0978 §The requirements, R1.
+        let engine = engine_with_text_key_users();
+
+        let mut insert = text_key_insert(1, "a", 1);
+        insert.writer_epoch = 7;
+        insert.writer_lsn = 1;
+        engine
+            .apply_wal_entry_bytes(&insert.encode())
+            .expect("the row must be applied");
+
+        // The delete names row 7, and the key says row 1.
+        let mut delete = text_key_delete(7, "a", 1);
+        delete.writer_epoch = 7;
+        delete.writer_lsn = 2;
+        engine
+            .apply_wal_entry_bytes(&delete.encode())
+            .expect("the delete must be applied");
+
+        let store = engine.get_version_store("users").unwrap();
+        assert!(store.is_deleted(1), "the row the key names must be gone");
+        assert!(
+            !store.is_deleted(7),
+            "the row the entry named is not the reader's row"
+        );
 
         engine.close_engine().unwrap();
     }

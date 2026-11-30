@@ -261,6 +261,104 @@ impl RowVersion {
     }
 }
 
+/// The key values of a row, in the schema's key-column order.
+///
+/// `None` when the table has no key: a table with no key has no key values,
+/// and a row in it is addressed by its row id.
+///
+/// A row that does not reach a key column's position — a row written before
+/// the column was added — holds a null there, which is what the fork's own
+/// NOT NULL key columns rule out.
+///
+/// See RFC-0978 §The requirements, R1.
+fn key_values_of(schema: &Schema, row: &Row) -> Option<Vec<Value>> {
+    if !schema.has_primary_key() {
+        return None;
+    }
+    let mut values = Vec::new();
+    for (position, column) in schema.columns.iter().enumerate() {
+        if column.primary_key {
+            values.push(
+                row.get(position)
+                    .cloned()
+                    .unwrap_or(Value::Null(column.data_type)),
+            );
+        }
+    }
+    Some(values)
+}
+
+/// The encoding of a row's **key**.
+///
+/// The key values are encoded with the existing per-value serialization,
+/// length-prefixed, so that two keys are equal exactly when the values they
+/// hold are equal. `Value` is neither `Hash` nor `Eq`, so the encoding is
+/// what the index keys on.
+///
+/// See RFC-0978 §The requirements, R1.
+fn encode_key(key_values: &[Value]) -> crate::core::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    for value in key_values {
+        let bytes = crate::storage::mvcc::persistence::serialize_value(value)?;
+        buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&bytes);
+    }
+    Ok(buf)
+}
+
+/// The store's **key index**: the key columns' values, and the row that holds
+/// them.
+///
+/// The index is what lets the apply address a row by its **key** rather than
+/// by a physical row id. A row's key is the table's key columns, as their
+/// values, and the index says which row holds a given key.
+///
+/// The key values are kept **encoded** rather than as values, because
+/// `Value` is neither `Hash` nor `Eq`. The encoding is the existing
+/// per-value serialization, length-prefixed, so two keys are equal exactly
+/// when the values they hold are equal.
+///
+/// The index holds one row per key. A row whose key is ambiguous — a null
+/// where the key says a value — shadows the others, which is the fork's own
+/// NOT NULL key columns' business and not the index's.
+///
+/// See RFC-0978 §The requirements, R1.
+#[derive(Default)]
+struct KeyIndex {
+    /// The key, and the row that holds it.
+    by_key: FxHashMap<Vec<u8>, i64>,
+    /// The row, and the key it holds.
+    by_row: FxHashMap<i64, Vec<u8>>,
+}
+
+impl KeyIndex {
+    /// Record that a row holds a key.
+    ///
+    /// The row's **old** key goes first: a row whose key changed holds one
+    /// key and not two, and the old one must not keep pointing at it.
+    fn insert(&mut self, row_id: i64, key: Vec<u8>) {
+        if let Some(old) = self.by_row.insert(row_id, key.clone()) {
+            if old != key {
+                self.by_key.remove(&old);
+            }
+        }
+        self.by_key.insert(key, row_id);
+    }
+
+    /// Record that a row holds no key: the row is gone, or its key is not
+    /// one the index can name.
+    fn remove(&mut self, row_id: i64) {
+        if let Some(old) = self.by_row.remove(&row_id) {
+            self.by_key.remove(&old);
+        }
+    }
+
+    /// The row that holds a key.
+    fn row_at(&self, key: &[u8]) -> Option<i64> {
+        self.by_key.get(key).copied()
+    }
+}
+
 /// What an install of a peer's row version means.
 ///
 /// See RFC-0978 §The requirements, R3, R4 and R5.
@@ -610,6 +708,20 @@ pub struct VersionStore {
     /// Updated on commit: +1 for INSERT, -1 for DELETE.
     /// This is an optimization for the common case of autocommit queries.
     committed_row_count: AtomicUsize,
+    /// The **key index**: the key columns' values, and the row that holds
+    /// them.
+    ///
+    /// See RFC-0978 §The requirements, R1.
+    key_index: RwLock<KeyIndex>,
+    /// Whether the key index is **stale**: a schema change moved the key
+    /// columns' positions, and the keys the index holds were computed
+    /// against the old ones.
+    ///
+    /// The index is rebuilt on the next lookup rather than at the change,
+    /// because a schema change does not always change the key.
+    ///
+    /// See RFC-0978 §The requirements, R1.
+    key_index_stale: AtomicBool,
 }
 
 impl VersionStore {
@@ -645,6 +757,8 @@ impl VersionStore {
             zone_maps: RwLock::new(None),
             max_version_history: 10, // Default: keep up to 10 previous versions
             committed_row_count: AtomicUsize::new(0),
+            key_index: RwLock::new(KeyIndex::default()),
+            key_index_stale: AtomicBool::new(false),
         }
     }
 
@@ -672,6 +786,8 @@ impl VersionStore {
             zone_maps: RwLock::new(None),
             max_version_history: 10,
             committed_row_count: AtomicUsize::new(0),
+            key_index: RwLock::new(KeyIndex::default()),
+            key_index_stale: AtomicBool::new(false),
         }
     }
 
@@ -736,9 +852,125 @@ impl VersionStore {
         self.schema.read().clone()
     }
 
+    /// The encoded **key** of a version, if it has one.
+    ///
+    /// The key is the table's key columns, as their values. A version that
+    /// is deleted holds no key — the row is gone — and a table with no key
+    /// has no key values to speak of.
+    ///
+    /// The key is read **before** the versions lock is taken, so that the
+    /// lock order stays one way: the versions lock, then the key index.
+    ///
+    /// See RFC-0978 §The requirements, R1.
+    fn encoded_key_of(&self, version: &RowVersion) -> Option<Vec<u8>> {
+        if version.is_deleted() {
+            return None;
+        }
+        let schema = self.schema.read();
+        let values = key_values_of(&schema, &version.data)?;
+        encode_key(&values).ok()
+    }
+
+    /// Record a row's key in the **key index**.
+    ///
+    /// `None` means the row holds no key: the row is gone, or the table has
+    /// no key, and the index forgets it.
+    ///
+    /// See RFC-0978 §The requirements, R1.
+    fn set_indexed_key(&self, row_id: i64, key: Option<Vec<u8>>) {
+        let mut index = self.key_index.write();
+        match key {
+            Some(key) => index.insert(row_id, key),
+            None => index.remove(row_id),
+        }
+    }
+
+    /// The row that holds the given row's **key**, if any.
+    ///
+    /// The row's key is the table's key columns' values, taken from the
+    /// row itself, and the answer is the row the reader holds under that
+    /// key.
+    ///
+    /// This is what lets the apply address a row by its key rather than by
+    /// a physical row id.
+    ///
+    /// See RFC-0978 §The requirements, R1.
+    pub fn row_at_row_key(&self, row: &Row) -> Option<i64> {
+        let schema = self.schema.read();
+        let values = key_values_of(&schema, row)?;
+        self.row_at_key(&values)
+    }
+
+    /// The row that holds a **key**, if any.
+    ///
+    /// The key values are the table's key columns' values, in the schema's
+    /// key-column order.
+    ///
+    /// This is what lets the apply address a row by its key rather than by
+    /// a physical row id.
+    ///
+    /// See RFC-0978 §The requirements, R1.
+    pub fn row_at_key(&self, key_values: &[Value]) -> Option<i64> {
+        let key = encode_key(key_values).ok()?;
+        self.ensure_key_index_fresh();
+        let index = self.key_index.read();
+        index.row_at(&key)
+    }
+
+    /// Rebuild the key index if a schema change made it **stale**.
+    ///
+    /// See RFC-0978 §The requirements, R1.
+    fn ensure_key_index_fresh(&self) {
+        if !self.key_index_stale.load(Ordering::Acquire) {
+            return;
+        }
+        self.rebuild_key_index();
+        self.key_index_stale.store(false, Ordering::Release);
+    }
+
+    /// Rebuild the **key index** from the rows the store holds.
+    ///
+    /// A schema change moves the key columns' positions, and the keys the
+    /// index holds were computed against the old ones. The rebuild is
+    /// O(rows), and a schema change is rare.
+    ///
+    /// See RFC-0978 §The requirements, R1.
+    pub fn rebuild_key_index(&self) {
+        // The rows are read first and the index is written after: the lock
+        // order stays one way, versions before the key index.
+        let rows: Vec<(i64, RowVersion)> = {
+            let versions = self.versions.read();
+            versions
+                .iter()
+                .map(|(row_id, chain)| (*row_id, chain.version.clone()))
+                .collect()
+        };
+
+        let keys: Vec<(i64, Option<Vec<u8>>)> = rows
+            .iter()
+            .map(|(row_id, version)| (*row_id, self.encoded_key_of(version)))
+            .collect();
+
+        let mut index = self.key_index.write();
+        *index = KeyIndex::default();
+        for (row_id, key) in keys {
+            match key {
+                Some(key) => index.insert(row_id, key),
+                None => index.remove(row_id),
+            }
+        }
+    }
+
     /// Returns a mutable reference to the schema (for modifications)
     /// Callers must use CompactArc::make_mut() to get &mut Schema
     pub fn schema_mut(&self) -> parking_lot::RwLockWriteGuard<'_, CompactArc<Schema>> {
+        // A schema change moves the key columns' positions, and the keys the
+        // index holds were computed against the old ones. The index is
+        // rebuilt on the next lookup rather than here, because a schema
+        // change does not always change the key.
+        //
+        // See RFC-0978 §The requirements, R1.
+        self.key_index_stale.store(true, Ordering::Release);
         self.schema.write()
     }
 
@@ -784,6 +1016,11 @@ impl VersionStore {
         }
 
         let is_new_version_deleted = version.deleted_at_txn_id != 0;
+
+        // The row's key, read before the versions lock is taken.
+        //
+        // See RFC-0978 §The requirements, R1.
+        let key = self.encoded_key_of(&version);
 
         // Use write lock for the entire operation (MVCC single-writer semantics)
         let mut versions = self.versions.write();
@@ -917,6 +1154,11 @@ impl VersionStore {
                 vacant.insert(new_entry);
             }
         }
+
+        // The row's key is recorded in the key index.
+        //
+        // See RFC-0978 §The requirements, R1.
+        self.set_indexed_key(row_id, key);
     }
 
     /// Adds multiple versions in batch - used by commit
@@ -930,6 +1172,14 @@ impl VersionStore {
         if self.closed.load(Ordering::Acquire) || batch.is_empty() {
             return;
         }
+
+        // The rows' keys, read before the versions lock is taken.
+        //
+        // See RFC-0978 §The requirements, R1.
+        let keys: Vec<(i64, Option<Vec<u8>>)> = batch
+            .iter()
+            .map(|(row_id, version)| (*row_id, self.encoded_key_of(version)))
+            .collect();
 
         // Use write lock for the entire batch operation (MVCC single-writer semantics)
         let mut versions = self.versions.write();
@@ -1077,6 +1327,14 @@ impl VersionStore {
             self.committed_row_count
                 .fetch_sub((-count_delta) as usize, Ordering::Relaxed);
         }
+
+        // The rows' keys are recorded in the key index.
+        //
+        // See RFC-0978 §The requirements, R1.
+        drop(versions);
+        for (row_id, key) in keys {
+            self.set_indexed_key(row_id, key);
+        }
     }
 
     /// Add a single version to the store (optimized for auto-commit single-row inserts)
@@ -1089,6 +1347,12 @@ impl VersionStore {
         }
 
         let is_new_version_deleted = version.deleted_at_txn_id != 0;
+
+        // The row's key, read before the versions lock is taken.
+        //
+        // See RFC-0978 §The requirements, R1.
+        let key = self.encoded_key_of(&version);
+
         let mut versions = self.versions.write();
 
         match versions.entry(row_id) {
@@ -1209,6 +1473,11 @@ impl VersionStore {
                 vacant.insert(new_entry);
             }
         }
+
+        // The row's key is recorded in the key index.
+        //
+        // See RFC-0978 §The requirements, R1.
+        self.set_indexed_key(row_id, key);
     }
 
     /// Quick check if a row might exist
@@ -9233,6 +9502,66 @@ mod tests {
         assert!(
             index.get_row_ids_equal(&[Value::from(10)]).is_empty(),
             "the index must not hold the value the row no longer holds"
+        );
+    }
+
+    #[test]
+    fn the_key_index_holds_the_rows_every_path_writes() {
+        // The index is maintained on every path a version reaches the
+        // store: the local commit (one row, and a batch) and the
+        // replicated install. A row the reader wrote itself must be found
+        // by its key too, or a peer's write of that key would land beside
+        // it rather than on it.
+        //
+        // See RFC-0978 §The requirements, R1.
+        use crate::core::DataType;
+
+        let schema = crate::core::SchemaBuilder::new("test_key_index")
+            .column("name", DataType::Text, false, true)
+            .column("age", DataType::Integer, true, false)
+            .build();
+
+        let checker = Arc::new(TestVisibilityChecker::new());
+        let store = VersionStore::with_visibility_checker(
+            "test_key_index".to_string(),
+            schema.clone(),
+            checker,
+        );
+
+        // One row, written on its own.
+        store.add_version_single(
+            1,
+            RowVersion::new(1, Row::from(vec![Value::text("a"), Value::from(1)])),
+        );
+        assert_eq!(
+            store.row_at_key(&[Value::text("a")]),
+            Some(1),
+            "the key must name the row the store holds"
+        );
+
+        // And a batch of two.
+        store.add_versions_batch(vec![
+            (
+                2,
+                RowVersion::new(2, Row::from(vec![Value::text("b"), Value::from(2)])),
+            ),
+            (
+                3,
+                RowVersion::new(2, Row::from(vec![Value::text("c"), Value::from(3)])),
+            ),
+        ]);
+        assert_eq!(store.row_at_key(&[Value::text("b")]), Some(2));
+        assert_eq!(store.row_at_key(&[Value::text("c")]), Some(3));
+
+        // A row that is deleted holds no key: the row is gone.
+        store.add_version_single(
+            2,
+            RowVersion::new_deleted(3, Row::from(vec![Value::text("b"), Value::from(2)])),
+        );
+        assert_eq!(
+            store.row_at_key(&[Value::text("b")]),
+            None,
+            "a deleted row holds no key"
         );
     }
 
