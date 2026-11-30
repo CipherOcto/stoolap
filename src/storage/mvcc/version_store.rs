@@ -9173,6 +9173,70 @@ mod tests {
     }
 
     #[test]
+    fn a_replicated_update_leaves_the_index_holding_only_the_rows_own_value() {
+        // The index holds the row's **current** values, and an install that
+        // replaces a row's values must not leave the old ones behind: an
+        // index that holds both finds a row by a value the row no longer
+        // holds.
+        //
+        // The install goes through the **store's own path**, so the index is
+        // the store's index and not something the apply wrote around, and
+        // the index's own replacement of a row's entry is what keeps it
+        // honest.
+        //
+        // See RFC-0978 §The requirements, R6.
+        use crate::core::DataType;
+        use crate::storage::index::HashIndex;
+
+        let schema = crate::core::SchemaBuilder::new("test_replicated_index")
+            .column("id", DataType::Integer, false, true)
+            .column("u", DataType::Integer, true, false)
+            .build();
+
+        let checker = Arc::new(TestVisibilityChecker::new());
+        let store = Arc::new(VersionStore::with_visibility_checker(
+            "test_replicated_index".to_string(),
+            schema.clone(),
+            checker,
+        ));
+
+        let index = Arc::new(HashIndex::new(
+            "idx_u".to_string(),
+            "test_replicated_index".to_string(),
+            vec!["u".to_string()],
+            vec![1],
+            vec![DataType::Integer],
+            false, // is_unique
+            0,
+        ));
+        store.add_index("idx_u".to_string(), index.clone());
+
+        // The peer's first write: the indexed column holds 10.
+        let first = RowVersion::new(1, Row::from(vec![Value::from(1), Value::from(10)]));
+        let outcome = store.install_replicated_version(1, first, 7, 1);
+        assert_eq!(outcome, InstallOutcome::Installed);
+        assert!(
+            index.get_row_ids_equal(&[Value::from(10)]).contains(&1),
+            "the index must hold the value the row holds"
+        );
+
+        // The peer's second write: the same row, and the indexed column now
+        // holds 20.
+        let second = RowVersion::new(2, Row::from(vec![Value::from(1), Value::from(20)]));
+        let outcome = store.install_replicated_version(1, second, 7, 2);
+        assert_eq!(outcome, InstallOutcome::Installed);
+
+        assert!(
+            index.get_row_ids_equal(&[Value::from(20)]).contains(&1),
+            "the index must hold the new value"
+        );
+        assert!(
+            index.get_row_ids_equal(&[Value::from(10)]).is_empty(),
+            "the index must not hold the value the row no longer holds"
+        );
+    }
+
+    #[test]
     fn test_unique_constraint_performance_bulk_update() {
         use crate::core::DataType;
         use crate::storage::index::HashIndex;
