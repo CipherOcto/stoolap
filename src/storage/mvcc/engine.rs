@@ -42,7 +42,7 @@ fn to_lowercase_cow(s: &str) -> Cow<'_, str> {
 use super::file_lock::FileLock;
 
 use crate::core::{
-    DataType, Error, ForeignKeyConstraint, IsolationLevel, Result, Schema, TableKind,
+    DataType, Error, ForeignKeyConstraint, IsolationLevel, Result, Row, Schema, TableKind,
 };
 use crate::storage::config::Config;
 use crate::storage::mvcc::wal_manager::{WALOperationType, WalFlags};
@@ -995,7 +995,7 @@ impl MVCCEngine {
         entry: crate::storage::mvcc::wal_manager::WALEntry,
         mode: ApplyMode,
     ) -> Result<()> {
-        use crate::storage::mvcc::persistence::{deserialize_row_version, IndexMetadata};
+        use crate::storage::mvcc::persistence::{deserialize_row_payload, IndexMetadata};
         use crate::storage::mvcc::wal_manager::WALOperationType;
 
         if mode == ApplyMode::Replicated {
@@ -1246,8 +1246,8 @@ impl MVCCEngine {
                 // replicated apply that is the worst outcome there is: the
                 // peer is told the entry was applied, and it was not.
                 let table_name = entry.table_name.to_lowercase();
-                let mut row_version = match deserialize_row_version(&entry.data) {
-                    Ok(row_version) => row_version,
+                let decoded = match deserialize_row_payload(&entry.data) {
+                    Ok(decoded) => decoded,
                     Err(e) => {
                         if mode == ApplyMode::Replicated {
                             return Err(Error::WalEntryDecode {
@@ -1263,6 +1263,7 @@ impl MVCCEngine {
                         return Ok(());
                     }
                 };
+                let mut row_version = decoded.version;
                 let store = match self.get_version_store(&table_name) {
                     Ok(store) => store,
                     Err(e) => {
@@ -1280,6 +1281,42 @@ impl MVCCEngine {
                         return Ok(());
                     }
                 };
+
+                // The values are mapped onto the reader's own catalog **by
+                // name**. The entry carries the names and the reader has the
+                // catalog, and mapping the values positionally would be
+                // right only while the two agree — which they stop doing
+                // the moment either side adds, drops or reorders a column.
+                //
+                // A payload that carries no names cannot be mapped without
+                // mapping it positionally, and the **replicated** apply
+                // refuses to do that. The recovery path accepts it: it is
+                // the reader's own log and the reader's own catalog, and a
+                // log written before the names existed is still a log the
+                // reader must be able to replay.
+                //
+                // The mapping happens **before** the authority check and
+                // before the watermark check, because both read the row's
+                // values against the reader's own catalog.
+                //
+                // See RFC-0978 §The requirements, R2.
+                match decoded.column_names {
+                    Some(ref names) => {
+                        row_version.data =
+                            map_row_by_name(store.schema().as_ref(), names, &row_version.data);
+                    }
+                    None => {
+                        if mode == ApplyMode::Replicated {
+                            return Err(Error::WalEntryDecode {
+                                table: table_name,
+                                detail: "the entry carries no column names, and a replicated \
+                                         apply maps the values by name"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                }
+
                 // Apply the version to the store.
                 //
                 // The replicated apply installs under the **ordering rule**:
@@ -4283,6 +4320,45 @@ fn same_column_type(
     }
 }
 
+/// Map an entry's values onto the receiver's catalog, **by name**.
+///
+/// The names are the **entry's** and the catalog is the **receiver's**. A
+/// payload that says "the third value is the third column of yours" is
+/// wrong the moment the two catalogs disagree, and the two disagree as soon
+/// as either side adds, drops or reorders a column.
+///
+/// Two rules follow from the entry being the row's **post-image**:
+///
+/// * A column the entry carries and the receiver does not have is dropped.
+///   The reader cannot store what it has no column for, and the schema
+///   difference was reported when the DDL arrived.
+/// * A column the receiver has and the entry does not carry holds null. The
+///   entry is the whole row, so a column it does not carry is a column it
+///   has no value for.
+///
+/// The names are matched case-insensitively, the way the fork's own catalog
+/// matches them.
+///
+/// See RFC-0978 §The requirements, R2.
+fn map_row_by_name(schema: &Schema, names: &[String], values: &Row) -> Row {
+    use std::collections::HashMap;
+
+    // The entry's names, lowercased, and the value each one carries.
+    let mut by_name: HashMap<String, &crate::core::Value> = HashMap::with_capacity(names.len());
+    for (name, value) in names.iter().zip(values.iter()) {
+        by_name.insert(name.to_lowercase(), value);
+    }
+
+    let mut mapped = Vec::with_capacity(schema.columns.len());
+    for column in schema.columns.iter() {
+        match by_name.get(&column.name_lower) {
+            Some(value) => mapped.push((*value).clone()),
+            None => mapped.push(crate::core::Value::Null(column.data_type)),
+        }
+    }
+    Row::from_values(mapped)
+}
+
 /// Whether two columns have the same **type**.
 ///
 /// The type is the data type and the parameters that go with it: a vector
@@ -5327,6 +5403,16 @@ impl EngineOperations {
     fn record_table_to_wal(&self, txn_id: i64, table: &MVCCTable) -> Result<()> {
         if let Some(ref pm) = self.persistence() {
             let table_name = table.name();
+            // The column names travel with the entry, so that a peer maps
+            // the values by name rather than by position.
+            //
+            // See RFC-0978 §The requirements, R2.
+            let column_names: Vec<String> = table
+                .schema()
+                .columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
             let pending = table.get_pending_versions();
 
             for (row_id, row_data, is_deleted, version_txn_id) in pending {
@@ -5352,7 +5438,14 @@ impl EngineOperations {
                     WALOperationType::Insert
                 };
 
-                pm.record_dml_operation(txn_id, table_name, row_id, op, &version)?;
+                pm.record_dml_operation(
+                    txn_id,
+                    table_name,
+                    row_id,
+                    op,
+                    &version,
+                    Some(&column_names),
+                )?;
             }
         }
         Ok(())
@@ -5526,6 +5619,16 @@ impl TransactionEngineOperations for EngineOperations {
         if let Some(ref pm) = self.persistence() {
             if pm.is_enabled() {
                 let table_name = table.name();
+                // The column names travel with the entry, so that a peer
+                // maps the values by name rather than by position.
+                //
+                // See RFC-0978 §The requirements, R2.
+                let column_names: Vec<String> = table
+                    .schema()
+                    .columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect();
                 let pending = table.get_pending_versions();
 
                 for (row_id, row_data, is_deleted, version_txn_id) in pending {
@@ -5556,7 +5659,14 @@ impl TransactionEngineOperations for EngineOperations {
                         WALOperationType::Insert
                     };
 
-                    pm.record_dml_operation(txn_id, table_name, row_id, op, &version)?;
+                    pm.record_dml_operation(
+                        txn_id,
+                        table_name,
+                        row_id,
+                        op,
+                        &version,
+                        Some(&column_names),
+                    )?;
                 }
             }
         }
@@ -5728,6 +5838,10 @@ mod tests {
     use super::*;
     use crate::core::{DataType, Row, SchemaBuilder, Value};
     use crate::storage::mvcc::wal_manager::WALEntry;
+
+    /// The `users` table's columns, in the order the reader's catalog has
+    /// them.
+    const USERS_COLUMNS: [&str; 2] = ["id", "name"];
 
     #[test]
     fn test_engine_creation() {
@@ -6250,10 +6364,20 @@ mod tests {
     // case "A replicated apply that cannot lose a fact".
 
     /// A WAL entry for a row in `table`, carrying a valid row version.
-    fn insert_entry(table: &str, row_id: i64, values: Vec<Value>) -> WALEntry {
+    /// A peer's write of a row, carrying the **column names** the entry
+    /// carries.
+    ///
+    /// The names are what a peer maps the values by: an entry that carries
+    /// no names can only be read positionally, and the replicated apply
+    /// refuses to do that.
+    ///
+    /// See RFC-0978 §The requirements, R2.
+    fn insert_entry(table: &str, names: &[&str], row_id: i64, values: Vec<Value>) -> WALEntry {
         let version = RowVersion::new(1, Row::from_values(values));
-        let data = crate::storage::mvcc::persistence::serialize_row_version(&version)
-            .expect("serialize row version");
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        let data =
+            crate::storage::mvcc::persistence::serialize_row_version_with_names(&version, &names)
+                .expect("serialize row version");
         WALEntry::new(1, table.to_string(), row_id, WALOperationType::Insert, data)
     }
 
@@ -6301,6 +6425,10 @@ mod tests {
 
         let entry = insert_entry(
             "revocations",
+            &[
+                "cap_root_hash",
+                crate::storage::mvcc::row_authority::AUTHORITY_COLUMN,
+            ],
             1,
             vec![Value::blob(vec![7u8; 32]), Value::blob(forged)],
         );
@@ -6328,6 +6456,10 @@ mod tests {
 
         let entry = insert_entry(
             "revocations",
+            &[
+                "cap_root_hash",
+                crate::storage::mvcc::row_authority::AUTHORITY_COLUMN,
+            ],
             1,
             vec![
                 Value::blob(vec![7u8; 32]),
@@ -6348,7 +6480,12 @@ mod tests {
         // without one is claiming something the table does not allow.
         let engine = engine_with_revocations();
 
-        let entry = insert_entry("revocations", 1, vec![Value::blob(vec![7u8; 32])]);
+        let entry = insert_entry(
+            "revocations",
+            &["cap_root_hash"],
+            1,
+            vec![Value::blob(vec![7u8; 32])],
+        );
 
         let err = engine
             .apply_wal_entry_mode(entry, ApplyMode::Replicated)
@@ -6367,7 +6504,12 @@ mod tests {
         let engine = MVCCEngine::in_memory();
         engine.open_engine().unwrap();
 
-        let entry = insert_entry("users", 1, vec![Value::integer(1), Value::text("a")]);
+        let entry = insert_entry(
+            "users",
+            &USERS_COLUMNS,
+            1,
+            vec![Value::integer(1), Value::text("a")],
+        );
 
         let err = engine
             .apply_wal_entry_mode(entry, ApplyMode::Replicated)
@@ -6386,7 +6528,12 @@ mod tests {
         let engine = MVCCEngine::in_memory();
         engine.open_engine().unwrap();
 
-        let entry = insert_entry("users", 1, vec![Value::integer(1), Value::text("a")]);
+        let entry = insert_entry(
+            "users",
+            &USERS_COLUMNS,
+            1,
+            vec![Value::integer(1), Value::text("a")],
+        );
 
         // Recovery is tolerant on purpose: a WAL that references something
         // this engine does not have is a WAL this engine must get past.
@@ -6401,7 +6548,12 @@ mod tests {
     fn replicated_apply_refuses_a_payload_it_cannot_decode() {
         let engine = engine_with_users();
 
-        let mut entry = insert_entry("users", 1, vec![Value::integer(1), Value::text("a")]);
+        let mut entry = insert_entry(
+            "users",
+            &USERS_COLUMNS,
+            1,
+            vec![Value::integer(1), Value::text("a")],
+        );
         entry.data = b"not a row version".to_vec();
 
         let err = engine
@@ -6422,6 +6574,7 @@ mod tests {
 
         let entry = insert_entry(
             "../../somewhere/else",
+            &USERS_COLUMNS,
             1,
             vec![Value::integer(1), Value::text("a")],
         );
@@ -6497,6 +6650,7 @@ mod tests {
     fn keyed_insert_entry(writer_epoch: u64, writer_lsn: u64, row_id: i64) -> WALEntry {
         let mut entry = insert_entry(
             "users",
+            &USERS_COLUMNS,
             row_id,
             vec![Value::integer(row_id), Value::text("a")],
         );
@@ -6933,6 +7087,82 @@ mod tests {
     }
 
     #[test]
+    fn a_replicated_row_is_mapped_by_name_and_not_by_position() {
+        // The entry carries its columns in the **writer's** order, and the
+        // reader's catalog has them in its own. The values are mapped by
+        // name, so the row that lands is the row the writer wrote.
+        //
+        // Mapping them positionally would have put "a" in the `id` column
+        // and 1 in the `name` column — a row that is wrong in both
+        // columns and wrong in a way no later check would catch.
+        //
+        // See RFC-0978 §The requirements, R2.
+        let engine = engine_with_users();
+
+        let entry = insert_entry(
+            "users",
+            &["name", "id"],
+            1,
+            vec![Value::text("a"), Value::integer(1)],
+        );
+        engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect("the row must be applied");
+
+        let store = engine.get_version_store("users").unwrap();
+        let expected = RowVersion::new(
+            1,
+            Row::from_values(vec![Value::integer(1), Value::text("a")]),
+        );
+        assert!(
+            store.holds_content(1, &expected),
+            "the row must hold the values the writer gave it, in the reader's own columns"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_replicated_row_that_carries_no_column_names_is_refused() {
+        // A payload written before the names existed can only be read by
+        // mapping its values positionally, and the replicated apply refuses
+        // to do that: the two catalogs need not agree, and a positional
+        // mapping that happens to be right today is a mapping that is
+        // wrong the day a column moves.
+        //
+        // The reader's own log is a different matter: the recovery path
+        // accepts a nameless payload, because it is the reader's own log
+        // and the reader's own catalog.
+        //
+        // See RFC-0978 §The requirements, R2.
+        let engine = engine_with_users();
+
+        let version = RowVersion::new(
+            1,
+            Row::from_values(vec![Value::integer(1), Value::text("a")]),
+        );
+        let data = crate::storage::mvcc::persistence::serialize_row_version(&version)
+            .expect("serialize row version");
+        let entry = WALEntry::new(1, "users".to_string(), 1, WALOperationType::Insert, data);
+
+        let err = engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect_err("the row must be refused");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryDecode { table, detail }) => {
+                assert_eq!(table, "users");
+                assert!(
+                    detail.contains("column names"),
+                    "the refusal must say what is missing: {detail}"
+                );
+            }
+            other => panic!("the refusal must name the cause: {other:?}"),
+        }
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
     fn the_reader_states_which_writer_lsn_it_holds() {
         // The reader's own statement, in the reader's own terms: the last
         // contiguous writer key applied, and whether that hold of the
@@ -7183,7 +7413,12 @@ mod tests {
         engine.open_engine().unwrap();
 
         // The reader has no such table: the apply is refused.
-        let mut entry = insert_entry("users", 1, vec![Value::integer(1), Value::text("a")]);
+        let mut entry = insert_entry(
+            "users",
+            &USERS_COLUMNS,
+            1,
+            vec![Value::integer(1), Value::text("a")],
+        );
         entry.writer_epoch = 7;
         entry.writer_lsn = 1;
 
@@ -7203,6 +7438,7 @@ mod tests {
     fn keyed_insert(writer_epoch: u64, writer_lsn: u64, row_id: i64, name: &str) -> WALEntry {
         let mut entry = insert_entry(
             "users",
+            &USERS_COLUMNS,
             row_id,
             vec![Value::integer(row_id), Value::text(name)],
         );

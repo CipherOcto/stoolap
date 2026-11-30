@@ -640,7 +640,7 @@ mod tests {
     /// A replicated insert of one row, carrying the writer's key.
     fn keyed_insert(writer_epoch: u64, writer_lsn: u64, row_id: i64) -> Vec<u8> {
         use crate::core::{Row, Value};
-        use crate::storage::mvcc::persistence::serialize_row_version;
+        use crate::storage::mvcc::persistence::serialize_row_version_with_names;
         use crate::storage::mvcc::version_store::RowVersion;
         use crate::storage::mvcc::wal_manager::{WALEntry, WALOperationType};
 
@@ -648,7 +648,13 @@ mod tests {
             1,
             Row::from_values(vec![Value::integer(row_id), Value::text("a")]),
         );
-        let data = serialize_row_version(&version).expect("serialize row version");
+        // The entry carries the column names, because a replicated apply
+        // maps the values by name.
+        //
+        // See RFC-0978 §The requirements, R2.
+        let names = vec!["id".to_string(), "name".to_string()];
+        let data =
+            serialize_row_version_with_names(&version, &names).expect("serialize row version");
         let mut entry = WALEntry::new(
             1,
             "users".to_string(),

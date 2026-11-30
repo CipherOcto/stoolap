@@ -478,6 +478,19 @@ impl PersistenceManager {
     }
 
     /// Record a DML operation (INSERT, UPDATE, DELETE)
+    ///
+    /// The payload carries the **column names** the row has, when the
+    /// caller knows them: an entry that carries no names can only be read
+    /// by mapping its values positionally, and a replicated apply refuses
+    /// to do that.
+    ///
+    /// A row whose values do not match the names it was given is written
+    /// without names, and the mismatch is reported: the entry is still
+    /// readable by the reader that wrote it, and a peer is told the entry
+    /// carries no names rather than being given a mapping that may be
+    /// wrong.
+    ///
+    /// See RFC-0978 §The requirements, R2.
     pub fn record_dml_operation(
         &self,
         txn_id: i64,
@@ -485,6 +498,7 @@ impl PersistenceManager {
         row_id: i64,
         op: WALOperationType,
         version: &RowVersion,
+        column_names: Option<&[String]>,
     ) -> Result<()> {
         if !self.is_enabled() {
             return Ok(());
@@ -493,7 +507,23 @@ impl PersistenceManager {
         let wal = self.wal.as_ref().ok_or(Error::WalNotInitialized)?;
 
         // Serialize row data
-        let data = serialize_row_version(version)?;
+        let data = match column_names {
+            Some(names) if names.len() == version.data.len() => {
+                serialize_row_version_with_names(version, names)?
+            }
+            Some(names) => {
+                tracing::warn!(
+                    table = %table_name,
+                    row_id = row_id,
+                    values = version.data.len(),
+                    names = names.len(),
+                    "the row's values and the column names do not match, so the entry carries \
+                     no names"
+                );
+                serialize_row_version(version)?
+            }
+            None => serialize_row_version(version)?,
+        };
 
         let entry = WALEntry::new(txn_id, table_name.to_string(), row_id, op, data);
 
@@ -715,6 +745,99 @@ const ROW_VERSION_MAGIC_V3: [u8; 8] = [0x52, 0x56, 0x33, 0x00, 0x00, 0x00, 0x00,
 /// Value: 0x8000000000345652 as little-endian = "RV4\0" + padding + 0x80
 const ROW_VERSION_MAGIC_V4: [u8; 8] = [0x52, 0x56, 0x34, 0x00, 0x00, 0x00, 0x00, 0x80];
 
+/// Magic bytes for RowVersion format v5: 8 bytes representing a negative i64
+///
+/// v5 adds the **column names** the entry carries, so that the receiver
+/// maps the values by name rather than by position. A positional payload
+/// says "the third value is the third column of *your* catalog", and the
+/// two catalogs need not agree.
+///
+/// Value: 0x8000000000355652 as little-endian = "RV5\0" + padding + 0x80
+const ROW_VERSION_MAGIC_V5: [u8; 8] = [0x52, 0x56, 0x35, 0x00, 0x00, 0x00, 0x00, 0x80];
+
+/// A decoded row payload: the version, and the column names the entry
+/// carried.
+///
+/// The names are the **entry's** names, not the receiver's. The decoded
+/// version's values are positional against the entry's own column order,
+/// and the receiver maps them onto its own catalog by name — because the
+/// two catalogs need not agree, and a payload that says "the third value is
+/// the third column of yours" is wrong the moment they do.
+///
+/// See RFC-0978 §The requirements, R2.
+#[derive(Clone, Debug)]
+pub struct DecodedRow {
+    /// The decoded version. Its data is positional against the **entry's**
+    /// column order.
+    pub version: RowVersion,
+    /// The column names the entry carried, in the entry's own order.
+    ///
+    /// `None` means the entry carried none: a payload written before the
+    /// names existed. The replicated apply refuses such a payload, because
+    /// mapping it would mean mapping it positionally.
+    pub column_names: Option<Vec<String>>,
+}
+
+/// Serialize a RowVersion to binary format, with the column names the entry
+/// carries (v5).
+///
+/// The names are the writer's own, one per value, in the writer's order.
+/// The receiver maps the values onto its own catalog by name.
+///
+/// See RFC-0978 §The requirements, R2.
+pub fn serialize_row_version_with_names(
+    version: &RowVersion,
+    column_names: &[String],
+) -> Result<Vec<u8>> {
+    if column_names.len() != version.data.len() {
+        return Err(Error::internal(format!(
+            "the row carries {} values but {} column names",
+            version.data.len(),
+            column_names.len()
+        )));
+    }
+
+    let mut buf = Vec::new();
+
+    // Magic bytes for v5 format
+    buf.extend_from_slice(&ROW_VERSION_MAGIC_V5);
+
+    // Transaction ID
+    buf.extend_from_slice(&version.txn_id.to_le_bytes());
+
+    // Deleted at transaction ID (0 if not deleted)
+    buf.extend_from_slice(&version.deleted_at_txn_id.to_le_bytes());
+
+    // Create time
+    buf.extend_from_slice(&version.create_time.to_le_bytes());
+
+    // The writer's epoch, and the writer's LSN: the ordering key of the
+    // write that produced this version. 0 means "no key".
+    buf.extend_from_slice(&version.writer_epoch.to_le_bytes());
+    buf.extend_from_slice(&version.ordering_key.to_le_bytes());
+
+    // Who wrote this version: this node, or a peer.
+    buf.push(version.origin.as_u8());
+
+    // The column names, one per value.
+    buf.extend_from_slice(&(column_names.len() as u16).to_le_bytes());
+    for name in column_names {
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(name.as_bytes());
+    }
+
+    // Data (Row - which is Vec<Value>), in the entry's own column order.
+    let values: Vec<&Value> = version.data.iter().collect();
+    buf.extend_from_slice(&(values.len() as u32).to_le_bytes());
+    for value in values {
+        let value_bytes = serialize_value(value)?;
+        buf.extend_from_slice(&(value_bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&value_bytes);
+    }
+
+    Ok(buf)
+}
+
 /// Serialize a RowVersion to binary format (v4 - with the origin)
 ///
 /// Format v4: magic(8) + txn_id(8) + deleted_at(8) + create_time(8) +
@@ -780,23 +903,137 @@ pub fn serialize_row_version(version: &RowVersion) -> Result<Vec<u8>> {
 /// which means "no key" — the ordering rule has nothing to compare. A version
 /// before v4 carries no origin either, and is attributed to the reader.
 pub fn deserialize_row_version(data: &[u8]) -> Result<RowVersion> {
+    Ok(deserialize_row_payload(data)?.version)
+}
+
+/// Decode a row payload: the version, and the column names the entry
+/// carried.
+///
+/// A payload written before the names existed decodes with no names, and
+/// the caller decides what that means: the recovery path accepts it — it
+/// is the reader's own log and the reader's own catalog — and the
+/// replicated apply refuses it, because mapping it would mean mapping it
+/// positionally.
+///
+/// See RFC-0978 §The requirements, R2.
+pub fn deserialize_row_payload(data: &[u8]) -> Result<DecodedRow> {
+    // Check for v5 format (8-byte magic representing negative i64)
+    if data.len() >= 8 && data[0..8] == ROW_VERSION_MAGIC_V5 {
+        return deserialize_row_payload_v5(data);
+    }
+
     // Check for v4 format (8-byte magic representing negative i64)
     if data.len() >= 8 && data[0..8] == ROW_VERSION_MAGIC_V4 {
-        return deserialize_row_version_v4(data);
+        return Ok(DecodedRow {
+            version: deserialize_row_version_v4(data)?,
+            column_names: None,
+        });
     }
 
     // Check for v3 format (8-byte magic representing negative i64)
     if data.len() >= 8 && data[0..8] == ROW_VERSION_MAGIC_V3 {
-        return deserialize_row_version_v3(data);
+        return Ok(DecodedRow {
+            version: deserialize_row_version_v3(data)?,
+            column_names: None,
+        });
     }
 
     // Check for v2 format (8-byte magic representing negative i64)
     if data.len() >= 8 && data[0..8] == ROW_VERSION_MAGIC_V2 {
-        return deserialize_row_version_v2(data);
+        return Ok(DecodedRow {
+            version: deserialize_row_version_v2(data)?,
+            column_names: None,
+        });
     }
 
     // Fall back to v1 format (legacy with row_id)
-    deserialize_row_version_v1(data)
+    Ok(DecodedRow {
+        version: deserialize_row_version_v1(data)?,
+        column_names: None,
+    })
+}
+
+/// Decode a v5 payload: the version, and the column names it carries.
+///
+/// Format v5: magic(8) + txn_id(8) + deleted_at(8) + create_time(8) +
+///            writer_epoch(8) + ordering_key(8) + origin(1) +
+///            name_count(2) + [name_len(2) + name]* +
+///            value_count(4) + [value_len(4) + value]*
+fn deserialize_row_payload_v5(data: &[u8]) -> Result<DecodedRow> {
+    if data.len() < 49 {
+        return Err(Error::internal("data too short for RowVersion v5"));
+    }
+
+    let mut pos = 8; // Skip 8-byte magic
+
+    // Transaction ID
+    let txn_id = i64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+
+    // Deleted at transaction ID
+    let deleted_at_txn_id = i64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+
+    // Create time
+    let create_time = i64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+
+    // The writer's epoch and the writer's LSN
+    let writer_epoch = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+    let ordering_key = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+
+    // Who wrote this version
+    let origin = RowOrigin::from_u8(data[pos]);
+    pos += 1;
+
+    // The column names
+    if pos + 2 > data.len() {
+        return Err(Error::internal("missing column name count"));
+    }
+    let name_count = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
+    pos += 2;
+
+    let mut column_names = Vec::with_capacity(name_count);
+    for _ in 0..name_count {
+        if pos + 2 > data.len() {
+            return Err(Error::internal("missing column name length"));
+        }
+        let name_len = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+        if pos + name_len > data.len() {
+            return Err(Error::internal("missing column name"));
+        }
+        let name = String::from_utf8(data[pos..pos + name_len].to_vec())
+            .map_err(|e| Error::internal(format!("invalid column name: {}", e)))?;
+        pos += name_len;
+        column_names.push(name);
+    }
+
+    // The values, in the entry's own column order
+    let values = deserialize_row_values(data, &mut pos)?;
+
+    if values.len() != column_names.len() {
+        return Err(Error::internal(format!(
+            "the payload carries {} values and {} column names",
+            values.len(),
+            column_names.len()
+        )));
+    }
+
+    Ok(DecodedRow {
+        version: RowVersion {
+            txn_id,
+            deleted_at_txn_id,
+            data: Row::from_values(values),
+            create_time,
+            writer_epoch,
+            ordering_key,
+            origin,
+        },
+        column_names: Some(column_names),
+    })
 }
 
 /// Deserialize v4 format (with the origin)
@@ -1485,7 +1722,7 @@ mod tests {
 
         // Record DML
         let version = RowVersion::new(1, Row::from_values(vec![Value::Integer(42)]));
-        pm.record_dml_operation(1, "test", 100, WALOperationType::Insert, &version)
+        pm.record_dml_operation(1, "test", 100, WALOperationType::Insert, &version, None)
             .unwrap();
         assert_eq!(pm.current_lsn(), 3);
 
@@ -1588,6 +1825,40 @@ mod tests {
     }
 
     #[test]
+    fn the_column_names_survive_the_round_trip() {
+        // The names are what a peer maps the values by, so they have to
+        // survive the round trip exactly — including their order, which is
+        // the entry's own and not the receiver's.
+        //
+        // See RFC-0978 §The requirements, R2.
+        let version = RowVersion::new(
+            7,
+            Row::from_values(vec![Value::text("a"), Value::Integer(1)]),
+        );
+        let names = vec!["name".to_string(), "id".to_string()];
+
+        let serialized =
+            serialize_row_version_with_names(&version, &names).expect("serialize row version");
+        let decoded = deserialize_row_payload(&serialized).expect("decode row payload");
+
+        assert_eq!(decoded.version.txn_id, 7);
+        assert_eq!(decoded.version.data.len(), 2);
+        assert_eq!(
+            decoded.column_names,
+            Some(names),
+            "the names must come back as they went in"
+        );
+
+        // And a payload written before the names existed carries none.
+        let legacy = serialize_row_version(&version).expect("serialize row version");
+        let decoded = deserialize_row_payload(&legacy).expect("decode row payload");
+        assert_eq!(
+            decoded.column_names, None,
+            "a payload without names must decode without names"
+        );
+    }
+
+    #[test]
     fn a_version_written_before_the_origin_existed_is_the_readers() {
         // A version from before the origin was recorded carries no origin at
         // all. It is attributed to the reader: the reader is the writer that
@@ -1626,8 +1897,15 @@ mod tests {
 
             for i in 1..=5 {
                 let version = RowVersion::new(i, Row::from_values(vec![Value::Integer(i * 10)]));
-                pm.record_dml_operation(i, "test", i * 100, WALOperationType::Insert, &version)
-                    .unwrap();
+                pm.record_dml_operation(
+                    i,
+                    "test",
+                    i * 100,
+                    WALOperationType::Insert,
+                    &version,
+                    None,
+                )
+                .unwrap();
                 // Commit each transaction
                 pm.record_commit(i).unwrap();
             }
