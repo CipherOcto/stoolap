@@ -86,7 +86,13 @@ jobs:
     - name: Cache
       uses: Swatinem/rust-cache@v2
 
-    # The whole suite, with every feature on: the replication adapter, the
-    # adapter's integration tests, and everything the default features carry.
+    # The whole suite, with the `sync` feature on: the replication adapter,
+    # the adapter's integration tests, and everything the default features
+    # carry.
+    #
+    # Not `--all-features`: that set includes the semantic (candle), duckdb
+    # and sqlite features, whose builds dominate the run and whose code this
+    # line does not touch. The lint job above still checks every feature, so
+    # nothing is uncompiled — only unrun.
     - name: Run tests
-      run: cargo test --all-features
+      run: cargo test --features sync
