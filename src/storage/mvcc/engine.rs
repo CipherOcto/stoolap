@@ -1130,7 +1130,7 @@ impl MVCCEngine {
                 // replicated apply that is the worst outcome there is: the
                 // peer is told the entry was applied, and it was not.
                 let table_name = entry.table_name.to_lowercase();
-                let row_version = match deserialize_row_version(&entry.data) {
+                let mut row_version = match deserialize_row_version(&entry.data) {
                     Ok(row_version) => row_version,
                     Err(e) => {
                         if mode == ApplyMode::Replicated {
@@ -1282,6 +1282,21 @@ impl MVCCEngine {
                         }
                     }
                 } else {
+                    // The recovered version carries the writer's key, so the
+                    // ordering rule still protects this row after a restart.
+                    //
+                    // A row that came back without its key would be
+                    // unprotected: the rule compares an arriving entry's key
+                    // against the installed version's, and there would be
+                    // nothing to compare against — so an older entry could
+                    // replace a newer version, and the reader would not know
+                    // it had lost one.
+                    //
+                    // See RFC-0978 §The requirements, R3.
+                    if entry.writer_lsn != 0 {
+                        row_version.ordering_key = entry.writer_lsn;
+                        row_version.writer_epoch = entry.writer_epoch;
+                    }
                     store.apply_recovered_version(entry.row_id, row_version);
                 }
             }
@@ -6236,6 +6251,80 @@ mod tests {
         }
 
         engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn the_watermark_survives_a_restart() {
+        // The reader's own log is where the watermark is persisted. A relayed
+        // entry is written to that log with the writer's key intact, and a
+        // reader that restarts rebuilds the watermark from the log rather
+        // than from a side file — so the reader still says the same thing
+        // about the writer's state after it comes back.
+        //
+        // This is the limb no test exercised: the substrate made it
+        // possible, and nothing proved it.
+        //
+        // See RFC-0978 §The requirements, R14.
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let db_path = tmp.path().join("watermark.db");
+
+        {
+            let config =
+                crate::storage::config::Config::with_path(db_path.to_string_lossy().into_owned());
+            let engine = MVCCEngine::new(config);
+            engine.open_engine().unwrap();
+            let schema = SchemaBuilder::new("users")
+                .column("id", DataType::Integer, false, true)
+                .column("name", DataType::Text, true, false)
+                .build();
+            engine.create_table(schema).unwrap();
+
+            // The relay path: the entry is written to the reader's own log
+            // with the writer's key intact, and the watermark advances only
+            // once it is durable there.
+            for lsn in 1..=3 {
+                let entry = keyed_insert_entry(7, lsn, lsn as i64);
+                engine
+                    .apply_wal_entry_relay(&entry.encode())
+                    .expect("the entry must be applied");
+            }
+            // The commit marker, as a peer's stream carries it. The reader's
+            // recovery replays a transaction's entries only once it has seen
+            // the marker, so a stream without one is a transaction that never
+            // committed — and the reader is right to skip it.
+            let mut commit = WALEntry::commit(1);
+            commit.writer_epoch = 7;
+            commit.writer_lsn = 4;
+            engine
+                .apply_wal_entry_relay(&commit.encode())
+                .expect("the commit must be applied");
+
+            assert_eq!(engine.applied_writer_key(7), 4);
+            engine.close_engine().unwrap();
+        }
+
+        // Reopen: the recovery path replays the reader's own log, and the
+        // writer's keys come back with it.
+        {
+            let config =
+                crate::storage::config::Config::with_path(db_path.to_string_lossy().into_owned());
+            let engine = MVCCEngine::new(config);
+            engine.open_engine().unwrap();
+            assert_eq!(
+                engine.applied_writer_key(7),
+                4,
+                "the watermark must survive the restart"
+            );
+
+            // And the rows came back with their writer's keys, so the
+            // ordering rule still protects them: a reader that restarted
+            // without them would let an older entry replace a newer version.
+            let store = engine.get_version_store("users").expect("the table");
+            assert_eq!(store.installed_ordering_key(1), Some((7, 1)));
+            assert_eq!(store.installed_ordering_key(2), Some((7, 2)));
+
+            engine.close_engine().unwrap();
+        }
     }
 
     #[test]
