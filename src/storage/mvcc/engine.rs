@@ -498,6 +498,84 @@ pub struct MVCCEngine {
     applied_keys: Mutex<AppliedKeys>,
 }
 
+/// A parsed `ALTER TABLE` change.
+///
+/// The change is parsed **before** it is applied, so the reader can ask
+/// whether its own schema accepts it before anything is touched. A change
+/// the reader's schema does not accept is a **drift**, and a drift is
+/// reported and leaves the reader's schema alone.
+///
+/// See RFC-0978 §The requirements, R8.
+#[derive(Debug, Clone)]
+enum AlterTableOp {
+    /// Add a column.
+    AddColumn {
+        /// The table the change names.
+        table: String,
+        /// The column's name.
+        column: String,
+        /// The column's type.
+        data_type: DataType,
+        /// Whether the column may hold null.
+        nullable: bool,
+        /// The column's default expression.
+        default_expr: Option<String>,
+        /// The column's vector dimensions, for a vector column.
+        vector_dimensions: u16,
+        /// The column's scale, for a quant column.
+        quant_scale: u8,
+    },
+    /// Drop a column.
+    DropColumn {
+        /// The table the change names.
+        table: String,
+        /// The column's name.
+        column: String,
+    },
+    /// Rename a column.
+    RenameColumn {
+        /// The table the change names.
+        table: String,
+        /// The column's name before the change.
+        old_column: String,
+        /// The column's name after the change.
+        new_column: String,
+    },
+    /// Change a column's type.
+    ModifyColumn {
+        /// The table the change names.
+        table: String,
+        /// The column's name.
+        column: String,
+        /// The column's new type.
+        data_type: DataType,
+        /// Whether the column may hold null.
+        nullable: bool,
+        /// The column's vector dimensions, for a vector column.
+        vector_dimensions: u16,
+    },
+    /// Rename a table.
+    RenameTable {
+        /// The table's name before the change.
+        table: String,
+        /// The table's name after the change.
+        new_table: String,
+    },
+}
+
+impl AlterTableOp {
+    /// The table the change names.
+    fn table(&self) -> &str {
+        match self {
+            AlterTableOp::AddColumn { table, .. }
+            | AlterTableOp::DropColumn { table, .. }
+            | AlterTableOp::RenameColumn { table, .. }
+            | AlterTableOp::ModifyColumn { table, .. }
+            | AlterTableOp::RenameTable { table, .. } => table,
+        }
+    }
+}
+
 impl MVCCEngine {
     /// Creates a new MVCC engine with the given configuration
     pub fn new(config: Config) -> Self {
@@ -1536,9 +1614,43 @@ impl MVCCEngine {
                 // Their changes should not be visible
             }
             WALOperationType::AlterTable => {
-                // Schema modification - replay the ALTER TABLE operation
-                if let Err(e) = self.replay_alter_table(&entry.data) {
-                    eprintln!("Warning: Failed to replay ALTER TABLE: {}", e);
+                // Schema modification - replay the ALTER TABLE operation.
+                //
+                // On the **replicated** path the change is checked against
+                // the reader's own schema **before** it is applied, and a
+                // change the reader's schema does not accept is a **drift**:
+                // it is reported, and the reader's schema is left exactly as
+                // it was.
+                //
+                // The old code printed the failure to stderr and carried on.
+                // That told the peer the alter had been applied when it had
+                // not, and it hid the drift: a reader whose schema did not
+                // match the writer's looked, from the outside, exactly like
+                // one that did.
+                //
+                // See RFC-0978 §The requirements, R8 and R9.
+                if mode == ApplyMode::Replicated {
+                    let op = Self::parse_alter_table(&entry.data).map_err(|e| {
+                        Error::WalEntryDecode {
+                            table: entry.table_name.to_lowercase(),
+                            detail: e.to_string(),
+                        }
+                    })?;
+                    self.check_alter_against_schema(&op)?;
+                    if let Err(e) = self.apply_alter_table(&op) {
+                        return Err(Error::WalEntrySchemaDrift {
+                            table: op.table().to_lowercase(),
+                            detail: e.to_string(),
+                        });
+                    }
+                } else if let Err(e) = self.replay_alter_table(&entry.data) {
+                    // The recovery path is tolerant: the reader's own log is
+                    // replayed, and a change it cannot apply is logged
+                    // rather than fatal. The replicated path above is not.
+                    tracing::warn!(
+                        error = %e,
+                        "recovery: skipping an ALTER TABLE the reader could not apply"
+                    );
                 }
             }
             WALOperationType::CreateView => {
@@ -2008,8 +2120,13 @@ impl MVCCEngine {
         Arc::clone(&self.registry)
     }
 
-    /// Replay an ALTER TABLE operation from WAL
-    fn replay_alter_table(&self, data: &[u8]) -> Result<()> {
+    /// Parse an `ALTER TABLE` entry's payload into the change it names.
+    ///
+    /// The parse is separate from the apply on purpose: the reader checks
+    /// the change against its own schema **before** it touches anything.
+    ///
+    /// See RFC-0978 §The requirements, R8.
+    fn parse_alter_table(data: &[u8]) -> Result<AlterTableOp> {
         if data.is_empty() {
             return Err(Error::internal("empty ALTER TABLE data"));
         }
@@ -2070,6 +2187,14 @@ impl MVCCEngine {
                     vector_dimensions = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap());
                     pos += 2;
                 }
+                // A quant column carries its **scale**, and the byte is part
+                // of the payload: without reading it, every byte after it
+                // is read one place off.
+                let mut quant_scale: u8 = 0;
+                if data_type == DataType::Quant && pos < data.len() {
+                    quant_scale = data[pos];
+                    pos += 1;
+                }
 
                 // Read nullable
                 if pos >= data.len() {
@@ -2079,34 +2204,39 @@ impl MVCCEngine {
                 pos += 1;
 
                 // Read default expression
-                let default_expr = if pos + 2 <= data.len() {
-                    let expr_len =
-                        u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
-                    pos += 2;
-                    if expr_len > 0 && pos + expr_len <= data.len() {
-                        let expr = String::from_utf8(data[pos..pos + expr_len].to_vec())
-                            .map_err(|e| Error::internal(format!("invalid default expr: {}", e)))?;
-                        Some(expr)
-                    } else {
-                        None
-                    }
-                } else {
+                if pos + 2 > data.len() {
+                    return Err(Error::internal(
+                        "invalid AddColumn data: missing default expression",
+                    ));
+                }
+                let expr_len = u16::from_le_bytes(data[pos..pos + 2].try_into().unwrap()) as usize;
+                pos += 2;
+                if pos + expr_len > data.len() {
+                    return Err(Error::internal(
+                        "invalid AddColumn data: missing default expression",
+                    ));
+                }
+                let default_expr = if expr_len == 0 {
                     None
+                } else {
+                    let expr = String::from_utf8(data[pos..pos + expr_len].to_vec())
+                        .map_err(|e| Error::internal(format!("invalid default expr: {}", e)))?;
+                    pos += expr_len;
+                    Some(expr)
                 };
 
-                // Apply the ADD COLUMN using engine method
-                self.create_column_with_default(
-                    &table_name,
-                    &column_name,
+                Ok(AlterTableOp::AddColumn {
+                    table: table_name,
+                    column: column_name,
                     data_type,
                     nullable,
                     default_expr,
                     vector_dimensions,
-                )?;
+                    quant_scale,
+                })
             }
             2 => {
                 // DropColumn
-                // Read column name
                 if pos + 2 > data.len() {
                     return Err(Error::internal(
                         "invalid DropColumn data: missing column name length",
@@ -2124,12 +2254,13 @@ impl MVCCEngine {
                 let column_name = String::from_utf8(data[pos..pos + col_name_len].to_vec())
                     .map_err(|e| Error::internal(format!("invalid column name: {}", e)))?;
 
-                // Apply the DROP COLUMN using engine method
-                self.drop_column(&table_name, &column_name)?;
+                Ok(AlterTableOp::DropColumn {
+                    table: table_name,
+                    column: column_name,
+                })
             }
             3 => {
                 // RenameColumn
-                // Read old column name
                 if pos + 2 > data.len() {
                     return Err(Error::internal(
                         "invalid RenameColumn data: missing old name length",
@@ -2148,7 +2279,6 @@ impl MVCCEngine {
                     .map_err(|e| Error::internal(format!("invalid old column name: {}", e)))?;
                 pos += old_name_len;
 
-                // Read new column name
                 if pos + 2 > data.len() {
                     return Err(Error::internal(
                         "invalid RenameColumn data: missing new name length",
@@ -2166,12 +2296,14 @@ impl MVCCEngine {
                 let new_name = String::from_utf8(data[pos..pos + new_name_len].to_vec())
                     .map_err(|e| Error::internal(format!("invalid new column name: {}", e)))?;
 
-                // Apply the RENAME COLUMN using engine method
-                self.rename_column(&table_name, &old_name, &new_name)?;
+                Ok(AlterTableOp::RenameColumn {
+                    table: table_name,
+                    old_column: old_name,
+                    new_column: new_name,
+                })
             }
             4 => {
                 // ModifyColumn
-                // Read column name
                 if pos + 2 > data.len() {
                     return Err(Error::internal(
                         "invalid ModifyColumn data: missing column name length",
@@ -2188,7 +2320,6 @@ impl MVCCEngine {
                 }
                 let column_name = String::from_utf8(data[pos..pos + col_name_len].to_vec())
                     .map_err(|e| Error::internal(format!("invalid column name: {}", e)))?;
-                pos += col_name_len;
 
                 // Read data type (1 byte, + 2 bytes dimension for Vector)
                 if pos >= data.len() {
@@ -2213,21 +2344,16 @@ impl MVCCEngine {
                 }
                 let nullable = data[pos] != 0;
 
-                // Apply the MODIFY COLUMN using engine method
-                self.modify_column_with_dimensions(
-                    &table_name,
-                    &column_name,
+                Ok(AlterTableOp::ModifyColumn {
+                    table: table_name,
+                    column: column_name,
                     data_type,
                     nullable,
                     vector_dimensions,
-                )?;
+                })
             }
             5 => {
-                // RenameTable - special handling since table name changes
-                // The table_name read above is actually old_table_name for RenameTable
-                // because we re-serialized in that format
-
-                // Read new table name
+                // RenameTable — the table name read above is the old name.
                 if pos + 2 > data.len() {
                     return Err(Error::internal(
                         "invalid RenameTable data: missing new name length",
@@ -2245,20 +2371,194 @@ impl MVCCEngine {
                 let new_table_name = String::from_utf8(data[pos..pos + new_name_len].to_vec())
                     .map_err(|e| Error::internal(format!("invalid new table name: {}", e)))?;
 
-                // Apply the RENAME TABLE using engine method
-                self.rename_table(&table_name, &new_table_name)?;
+                Ok(AlterTableOp::RenameTable {
+                    table: table_name,
+                    new_table: new_table_name,
+                })
             }
-            _ => {
-                return Err(Error::internal(format!(
-                    "unknown ALTER TABLE operation type: {}",
-                    op_type
-                )));
-            }
+            _ => Err(Error::internal(format!(
+                "unknown ALTER TABLE operation type: {}",
+                op_type
+            ))),
         }
-
-        Ok(())
     }
 
+    /// Whether the reader's own schema **accepts** an `ALTER TABLE` change.
+    ///
+    /// The question is not "does the change apply" but "does the reader's
+    /// schema end up in the state the change describes". A change whose
+    /// result the reader's schema already holds is a **no-op**; a change
+    /// whose result the reader's schema cannot hold is a **drift**.
+    ///
+    /// The check is asked **before** the change is applied, so a drift leaves
+    /// the reader's schema exactly as it was.
+    ///
+    /// See RFC-0978 §The requirements, R8.
+    fn check_alter_against_schema(&self, op: &AlterTableOp) -> Result<()> {
+        let table_lower = op.table().to_lowercase();
+
+        let drift = |detail: String| {
+            Err(Error::WalEntrySchemaDrift {
+                table: table_lower.clone(),
+                detail,
+            })
+        };
+
+        // The **version store** holds the schema that is the source of truth
+        // for the table's columns — the engine's map is a cache of it. The
+        // check asks the source of truth, so it never decides against a
+        // stale copy.
+        let store = match self.get_version_store(&table_lower) {
+            Ok(store) => store,
+            Err(_) => {
+                return drift(
+                    "the reader does not have the table the change names, so the change cannot \
+                     be applied to it"
+                        .to_string(),
+                );
+            }
+        };
+        let schema = store.schema();
+
+        match op {
+            AlterTableOp::AddColumn {
+                column,
+                data_type,
+                vector_dimensions,
+                quant_scale,
+                ..
+            } => {
+                let column_lower = column.to_lowercase();
+                match schema.get_column_by_name(&column_lower) {
+                    // The reader already has the column. The change's result
+                    // and the reader's schema agree, so the change is a
+                    // no-op — unless the types differ, and then the reader's
+                    // schema cannot hold the change's result.
+                    Some(existing)
+                        if same_column_type(
+                            existing.data_type,
+                            existing.vector_dimensions,
+                            existing.quant_scale,
+                            *data_type,
+                            *vector_dimensions,
+                            *quant_scale,
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    Some(_) => drift(format!(
+                        "the reader already has the column '{column}', and its type differs from \
+                         the change's"
+                    )),
+                    None => Ok(()),
+                }
+            }
+            AlterTableOp::DropColumn { column, .. } => {
+                let column_lower = column.to_lowercase();
+                if schema.get_column_by_name(&column_lower).is_none() {
+                    // The reader has no such column, so dropping it changes
+                    // nothing: the result is the reader's schema already.
+                    return Ok(());
+                }
+                Ok(())
+            }
+            AlterTableOp::RenameColumn {
+                old_column,
+                new_column,
+                ..
+            } => {
+                let old_lower = old_column.to_lowercase();
+                if schema.get_column_by_name(&old_lower).is_none() {
+                    return drift(format!(
+                        "the reader has no column '{old_column}', so the rename cannot be applied \
+                         to it"
+                    ));
+                }
+                let new_lower = new_column.to_lowercase();
+                if new_lower != old_lower && schema.get_column_by_name(&new_lower).is_some() {
+                    return drift(format!(
+                        "the reader already has a column '{new_column}', so the rename would \
+                         collide with it"
+                    ));
+                }
+                Ok(())
+            }
+            AlterTableOp::ModifyColumn { column, .. } => {
+                let column_lower = column.to_lowercase();
+                if schema.get_column_by_name(&column_lower).is_none() {
+                    return drift(format!(
+                        "the reader has no column '{column}', so the change cannot be applied to \
+                         it"
+                    ));
+                }
+                Ok(())
+            }
+            AlterTableOp::RenameTable { new_table, .. } => {
+                let new_lower = new_table.to_lowercase();
+                if new_lower != table_lower && self.get_version_store(&new_lower).is_ok() {
+                    return drift(format!(
+                        "the reader already has a table '{new_table}', so the rename would collide \
+                         with it"
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Apply an `ALTER TABLE` change to the reader's own schema.
+    ///
+    /// The change has been checked against the reader's schema already; this
+    /// is the part that touches it.
+    ///
+    /// See RFC-0978 §The requirements, R8.
+    fn apply_alter_table(&self, op: &AlterTableOp) -> Result<()> {
+        match op {
+            AlterTableOp::AddColumn {
+                table,
+                column,
+                data_type,
+                nullable,
+                default_expr,
+                vector_dimensions,
+                quant_scale,
+            } => self.create_column_with_default_scaled(
+                table,
+                column,
+                *data_type,
+                *nullable,
+                default_expr.clone(),
+                *vector_dimensions,
+                *quant_scale,
+            ),
+            AlterTableOp::DropColumn { table, column } => self.drop_column(table, column),
+            AlterTableOp::RenameColumn {
+                table,
+                old_column,
+                new_column,
+            } => self.rename_column(table, old_column, new_column),
+            AlterTableOp::ModifyColumn {
+                table,
+                column,
+                data_type,
+                nullable,
+                vector_dimensions,
+            } => self.modify_column_with_dimensions(
+                table,
+                column,
+                *data_type,
+                *nullable,
+                *vector_dimensions,
+            ),
+            AlterTableOp::RenameTable { table, new_table } => self.rename_table(table, new_table),
+        }
+    }
+
+    /// Replay an ALTER TABLE operation from WAL
+    fn replay_alter_table(&self, data: &[u8]) -> Result<()> {
+        let op = Self::parse_alter_table(data)?;
+        self.apply_alter_table(&op)
+    }
     /// Check if we should skip WAL writes (during recovery replay)
     fn should_skip_wal(&self) -> bool {
         self.loading_from_disk.load(Ordering::Acquire)
@@ -2607,6 +2907,35 @@ impl MVCCEngine {
         default_expr: Option<String>,
         vector_dimensions: u16,
     ) -> Result<()> {
+        self.create_column_with_default_scaled(
+            table_name,
+            column_name,
+            data_type,
+            nullable,
+            default_expr,
+            vector_dimensions,
+            0,
+        )
+    }
+
+    /// Add a column, with the scale of a **quant** column.
+    ///
+    /// The scale is a parameter of the type, and a type without it is a
+    /// different type: a decimal column with scale four and a decimal column
+    /// with scale two are not the same column, and a schema that lost the
+    /// scale is a schema that does not match.
+    ///
+    /// See RFC-0978 §The requirements, R8.
+    pub fn create_column_with_default_scaled(
+        &self,
+        table_name: &str,
+        column_name: &str,
+        data_type: DataType,
+        nullable: bool,
+        default_expr: Option<String>,
+        vector_dimensions: u16,
+        quant_scale: u8,
+    ) -> Result<()> {
         if !self.is_open() {
             return Err(Error::EngineNotOpen);
         }
@@ -2640,6 +2969,7 @@ impl MVCCEngine {
                 );
                 col.default_expr = default_expr;
                 col.vector_dimensions = vector_dimensions;
+                col.quant_scale = quant_scale;
                 vs_schema.add_column(col)?;
             }
         }
@@ -3928,22 +4258,80 @@ pub struct SnapshotInstall {
     pub rows: u64,
 }
 
+/// Whether a column's type is the same as a change's type.
+///
+/// The type is the data type and the parameters that go with it: a vector
+/// column's dimensions and a quant column's scale.
+///
+/// See RFC-0978 §The requirements, R8.
+#[allow(clippy::too_many_arguments)]
+fn same_column_type(
+    a_type: DataType,
+    a_dimensions: u16,
+    a_scale: u8,
+    b_type: DataType,
+    b_dimensions: u16,
+    b_scale: u8,
+) -> bool {
+    if a_type != b_type {
+        return false;
+    }
+    match a_type {
+        DataType::Vector => a_dimensions == b_dimensions,
+        DataType::Quant => a_scale == b_scale,
+        _ => true,
+    }
+}
+
+/// Whether two columns have the same **type**.
+///
+/// The type is the data type and the parameters that go with it: a vector
+/// column's dimensions and a quant column's scale. Two columns whose types
+/// differ in a parameter are different types, and a schema that differs in
+/// one does not match.
+///
+/// See RFC-0978 §The requirements, R8.
+fn column_types_match(a: &crate::core::SchemaColumn, b: &crate::core::SchemaColumn) -> bool {
+    if a.data_type != b.data_type {
+        return false;
+    }
+    match a.data_type {
+        DataType::Vector => a.vector_dimensions == b.vector_dimensions,
+        DataType::Quant => a.quant_scale == b.quant_scale,
+        _ => true,
+    }
+}
+
+/// Whether two schemas **match**.
+///
+/// The rule is: the same **key columns**, the same **column names**, and the
+/// same **types**, **in any order**. The order is not part of the match: a
+/// table whose key columns are (a, b) and a table whose key columns are
+/// (b, a) have the same key, and a table whose columns are in a different
+/// order has the same columns.
+///
+/// Any other difference is a **drift**, and a drift is reported and leaves
+/// the reader's schema alone.
+///
+/// See RFC-0978 §The requirements, R8.
 fn schemas_match(reader: &Schema, incoming: &Schema) -> bool {
     if reader.column_count() != incoming.column_count() {
         return false;
     }
 
-    // The same key columns.
-    let reader_keys: Vec<&str> = reader
+    // The same key columns, in any order.
+    let mut reader_keys: Vec<&str> = reader
         .primary_key_columns()
         .iter()
         .map(|c| c.name_lower.as_str())
         .collect();
-    let incoming_keys: Vec<&str> = incoming
+    let mut incoming_keys: Vec<&str> = incoming
         .primary_key_columns()
         .iter()
         .map(|c| c.name_lower.as_str())
         .collect();
+    reader_keys.sort_unstable();
+    incoming_keys.sort_unstable();
     if reader_keys != incoming_keys {
         return false;
     }
@@ -3954,7 +4342,7 @@ fn schemas_match(reader: &Schema, incoming: &Schema) -> bool {
             return false;
         };
         match incoming.get_column_by_name(&column.name_lower) {
-            Some(other) if other.data_type == column.data_type => {}
+            Some(other) if column_types_match(column, other) => {}
             _ => return false,
         }
     }
@@ -6191,6 +6579,29 @@ mod tests {
         engine
     }
 
+    /// A peer's `ALTER TABLE` that adds a column.
+    ///
+    /// The payload is the writer's own: the operation's byte, the table
+    /// name, the column's name, its type, whether it may hold null, and
+    /// the length of its default expression.
+    fn add_column_entry(
+        table: &str,
+        column: &str,
+        data_type: DataType,
+        nullable: bool,
+    ) -> WALEntry {
+        let mut data = Vec::new();
+        data.push(1u8);
+        data.extend_from_slice(&(table.len() as u16).to_le_bytes());
+        data.extend_from_slice(table.as_bytes());
+        data.extend_from_slice(&(column.len() as u16).to_le_bytes());
+        data.extend_from_slice(column.as_bytes());
+        data.push(data_type.as_u8());
+        data.push(if nullable { 1 } else { 0 });
+        data.extend_from_slice(&0u16.to_le_bytes());
+        WALEntry::new(1, table.to_string(), 0, WALOperationType::AlterTable, data)
+    }
+
     /// A peer's delete of a row.
     fn delete_entry(writer_epoch: u64, writer_lsn: u64, row_id: i64) -> WALEntry {
         let mut entry = WALEntry::new(
@@ -6407,6 +6818,118 @@ mod tests {
         );
 
         engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_replicated_alter_the_readers_schema_accepts_is_applied() {
+        // The change is one the reader's schema can hold: it adds a column
+        // the reader does not have. It is applied, and the reader's schema
+        // says so afterwards.
+        //
+        // See RFC-0978 §The requirements, R8.
+        let engine = engine_with_users();
+
+        let entry = add_column_entry("users", "age", DataType::Integer, true);
+        engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect("the change must be applied");
+
+        let store = engine.get_version_store("users").unwrap();
+        assert!(
+            store.schema().has_column("age"),
+            "the reader's schema must hold the column the change adds"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_replicated_alter_the_readers_schema_does_not_accept_is_refused() {
+        // The change adds a column the reader already has, with a different
+        // type. The reader's schema cannot hold the change's result, so the
+        // change is a **drift**: it is reported, and the reader's schema is
+        // left exactly as it was.
+        //
+        // The old code printed the failure to stderr and carried on, which
+        // told the peer the change had been applied when it had not.
+        //
+        // See RFC-0978 §The requirements, R8 and R9.
+        let engine = engine_with_users();
+
+        let entry = add_column_entry("users", "id", DataType::Text, true);
+        let err = engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect_err("the change must be refused");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntrySchemaDrift { table, .. }) => {
+                assert_eq!(table, "users");
+            }
+            other => panic!("the refusal must name the drift: {other:?}"),
+        }
+
+        let store = engine.get_version_store("users").unwrap();
+        let schema = store.schema();
+        assert_eq!(
+            schema.column_count(),
+            2,
+            "the reader's schema must be left as it was"
+        );
+        let id = schema
+            .get_column_by_name("id")
+            .expect("the column is there");
+        assert_eq!(
+            id.data_type,
+            DataType::Integer,
+            "the reader's own column must keep its own type"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn the_schema_match_ignores_the_order_of_the_key_columns() {
+        // "The same key columns, the same column names, and the same types,
+        // **in any order**." The order of a composite key is not part of
+        // the key: a table whose key is (a, b) and a table whose key is
+        // (b, a) have the same key.
+        //
+        // See RFC-0978 §The requirements, R8.
+        let reader = SchemaBuilder::new("t")
+            .column("a", DataType::Integer, false, true)
+            .column("b", DataType::Integer, false, true)
+            .column("c", DataType::Text, true, false)
+            .build();
+        let incoming = SchemaBuilder::new("t")
+            .column("b", DataType::Integer, false, true)
+            .column("a", DataType::Integer, false, true)
+            .column("c", DataType::Text, true, false)
+            .build();
+
+        assert!(
+            schemas_match(&reader, &incoming),
+            "the order of the key columns is not part of the match"
+        );
+    }
+
+    #[test]
+    fn the_schema_match_notices_a_type_that_differs() {
+        // A column of a different type is a different column, and the
+        // schemas do not match.
+        //
+        // See RFC-0978 §The requirements, R8.
+        let reader = SchemaBuilder::new("t")
+            .column("id", DataType::Integer, false, true)
+            .column("name", DataType::Text, true, false)
+            .build();
+        let incoming = SchemaBuilder::new("t")
+            .column("id", DataType::Integer, false, true)
+            .column("name", DataType::Integer, true, false)
+            .build();
+
+        assert!(
+            !schemas_match(&reader, &incoming),
+            "a column of a different type must not match"
+        );
     }
 
     #[test]
