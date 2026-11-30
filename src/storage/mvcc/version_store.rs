@@ -4769,6 +4769,46 @@ impl VersionStore {
         InstallOutcome::Installed
     }
 
+    /// Whether the row already holds this content.
+    ///
+    /// The content is the post-image: the row's values, or the fact that the
+    /// row is deleted. This is the question that tells a **replay** (a no-op)
+    /// from a **refusal**: an entry at or below the applied watermark whose
+    /// content the reader does not hold is a write the reader's watermark
+    /// claims it holds and does not.
+    ///
+    /// The installed version's **key** is not part of the answer. The question
+    /// is whether the reader holds the content, not which write put it there:
+    /// a peer that resends an old write of content the reader already has has
+    /// nothing to add, and a reader that treated it as a failure would report
+    /// a problem where there is none.
+    ///
+    /// See RFC-0978 §The requirements, R4 and R5.
+    pub fn holds_content(&self, row_id: i64, version: &RowVersion) -> bool {
+        let versions = self.versions.read();
+        let Some(installed) = versions.get(row_id).map(|chain| chain.version.clone()) else {
+            return false;
+        };
+        installed.is_deleted() == version.is_deleted() && installed.data == version.data
+    }
+
+    /// Whether the row is already deleted.
+    ///
+    /// A delete's content is the fact that the row is gone, and this is the
+    /// question that tells a **replay** (a no-op) from a **refusal**: an
+    /// entry at or below the applied watermark whose content the reader does
+    /// not hold is a write the reader's watermark claims it holds and does
+    /// not.
+    ///
+    /// See RFC-0978 §The requirements, R4.
+    pub fn is_deleted(&self, row_id: i64) -> bool {
+        let versions = self.versions.read();
+        versions
+            .get(row_id)
+            .map(|chain| chain.version.is_deleted())
+            .unwrap_or(false)
+    }
+
     pub fn apply_recovered_version(&self, row_id: i64, version: RowVersion) {
         let is_deleted = version.is_deleted();
         let row_data = version.data.clone();

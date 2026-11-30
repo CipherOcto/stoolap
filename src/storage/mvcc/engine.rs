@@ -1189,6 +1189,10 @@ impl MVCCEngine {
                     // need to know what a revocation is for the check to be
                     // meaningful.
                     //
+                    // It comes first because it governs whether the row may be
+                    // **attributed** at all: a row nobody signed is refused
+                    // as unsigned, whatever its place in the writer's order.
+                    //
                     // See RFC-0978 §The requirements, R18.
                     let schema = store.schema();
                     crate::storage::mvcc::row_authority::verify_row_authority(
@@ -1196,6 +1200,54 @@ impl MVCCEngine {
                         &row_version.data,
                         &table_name,
                     )?;
+
+                    // The **watermark** is checked next, and before the
+                    // install. The watermark is the state the reader claims
+                    // to hold of that writer. An entry at or below it says
+                    // something the reader has already passed — and if the
+                    // reader does not hold the entry's content, then the
+                    // state it claims to hold was never there. Installing the
+                    // entry now would paper over that: the reader would hold
+                    // a state that never existed, and every peer it served
+                    // from it would inherit the same lie.
+                    //
+                    // So the entry is refused and reported, unless its
+                    // content is already installed — a replay, which is a
+                    // no-op and changes nothing.
+                    //
+                    // One case is decided by the install itself, and it is
+                    // more specific than this one: an entry at the installed
+                    // version's own key is a replay or a **conflict**, and
+                    // this check must not take the conflict away. A writer
+                    // that sent two contents under one key equivocated, and
+                    // that is a different failure from a reader that is
+                    // missing a write.
+                    //
+                    // See RFC-0978 §The requirements, R4, R5 and R6.
+                    let watermark = self
+                        .applied_keys
+                        .lock()
+                        .unwrap()
+                        .watermark(entry.writer_epoch);
+                    if entry.writer_lsn != 0 && entry.writer_lsn <= watermark {
+                        let at_the_installed_key = matches!(
+                            store.installed_ordering_key(entry.row_id),
+                            Some((epoch, key))
+                                if epoch == entry.writer_epoch && key == entry.writer_lsn
+                        );
+                        if !at_the_installed_key {
+                            if !store.holds_content(entry.row_id, &row_version) {
+                                return Err(Error::WalEntryLsnRegression {
+                                    expected: watermark,
+                                    actual: entry.writer_lsn,
+                                });
+                            }
+                            // The content is already installed: this is a
+                            // replay, and a replay is a no-op. Nothing to
+                            // install, and nothing to report.
+                            return Ok(());
+                        }
+                    }
 
                     let outcome = store.install_replicated_version(
                         entry.row_id,
@@ -1244,6 +1296,43 @@ impl MVCCEngine {
                         //
                         // See RFC-0978 §The requirements, R3.
                         if mode == ApplyMode::Replicated && entry.writer_lsn != 0 {
+                            // The **watermark** is checked first, and for the
+                            // same reason a row's is: an entry at or below it
+                            // says something the reader has already passed,
+                            // and if the reader does not hold the delete, then
+                            // the state it claims to hold was never there.
+                            //
+                            // A delete whose row is already gone is a replay,
+                            // and a replay is a no-op.
+                            //
+                            // See RFC-0978 §The requirements, R4.
+                            let watermark = self
+                                .applied_keys
+                                .lock()
+                                .unwrap()
+                                .watermark(entry.writer_epoch);
+                            if entry.writer_lsn <= watermark {
+                                // An entry at the installed version's own key
+                                // is decided by the ordering checks below,
+                                // and this one must not take that away.
+                                let at_the_installed_key = matches!(
+                                    store.installed_ordering_key(entry.row_id),
+                                    Some((epoch, key))
+                                        if epoch == entry.writer_epoch && key == entry.writer_lsn
+                                );
+                                if !at_the_installed_key {
+                                    if !store.is_deleted(entry.row_id) {
+                                        return Err(Error::WalEntryLsnRegression {
+                                            expected: watermark,
+                                            actual: entry.writer_lsn,
+                                        });
+                                    }
+                                    // The delete is already installed: a
+                                    // no-op.
+                                    return Ok(());
+                                }
+                            }
+
                             if let Some((installed_epoch, installed_key)) =
                                 store.installed_ordering_key(entry.row_id)
                             {
@@ -5815,6 +5904,115 @@ mod tests {
         assert_eq!(engine.applied_writer_key(7), 1);
         assert!(!engine.holds_writer_state(7));
         assert_eq!(engine.missing_writer_keys(7), vec![2]);
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn an_entry_at_or_below_the_watermark_whose_row_is_missing_is_refused() {
+        // The reader applies the writer's entries 1 and 2, so its watermark is
+        // 2 and it claims to hold the writer's state there. An older entry
+        // for a row the reader does not have arrives afterwards: it is at or
+        // below the watermark, and the reader does not hold its content — so
+        // the state the watermark claims was never there, and the entry is
+        // refused rather than quietly installed.
+        //
+        // See RFC-0978 §The requirements, R4.
+        let engine = engine_with_users();
+
+        for lsn in 1..=2 {
+            let entry = keyed_insert_entry(7, lsn, lsn as i64);
+            engine
+                .apply_wal_entry_bytes(&entry.encode())
+                .expect("the entry must be applied");
+        }
+        assert_eq!(engine.applied_writer_key(7), 2);
+
+        // An older key, for a row the reader does not hold.
+        let late = keyed_insert_entry(7, 1, 99);
+        let err = engine
+            .apply_wal_entry_bytes(&late.encode())
+            .expect_err("an entry below the watermark must be refused");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryLsnRegression { expected, actual }) => {
+                assert_eq!(expected, 2);
+                assert_eq!(actual, 1);
+            }
+            other => panic!("expected a regression, got {other:?}"),
+        }
+
+        // And the refusal did not install it: the row is still missing.
+        let row = engine
+            .get_version_store("users")
+            .unwrap()
+            .installed_ordering_key(99);
+        assert!(row.is_none(), "the refused entry must not be installed");
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn an_entry_at_or_below_the_watermark_whose_content_is_installed_is_a_no_op() {
+        // The same entry, sent twice. The second time the content is already
+        // installed, so it is a replay: a no-op, and not a failure.
+        //
+        // See RFC-0978 §The requirements, R4 and R5.
+        let engine = engine_with_users();
+
+        let first = keyed_insert_entry(7, 1, 1);
+        engine
+            .apply_wal_entry_bytes(&first.encode())
+            .expect("the entry must be applied");
+        let second = keyed_insert_entry(7, 2, 2);
+        engine
+            .apply_wal_entry_bytes(&second.encode())
+            .expect("the entry must be applied");
+        assert_eq!(engine.applied_writer_key(7), 2);
+
+        engine
+            .apply_wal_entry_bytes(&first.encode())
+            .expect("a replay is not a failure");
+
+        // The watermark does not move: a replay does not advance it.
+        assert_eq!(engine.applied_writer_key(7), 2);
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_delete_at_or_below_the_watermark_whose_row_is_alive_is_refused() {
+        // The same rule for a delete. The reader holds the writer's state at
+        // its watermark, and the row is still there: the delete is not
+        // something the reader has already passed.
+        //
+        // The delete's key is not the row's own key, so the ordering checks
+        // alone would let it through — the row was written at key 1, and this
+        // delete carries key 3.
+        //
+        // See RFC-0978 §The requirements, R4.
+        let engine = engine_with_users();
+
+        for lsn in 1..=5 {
+            let entry = keyed_insert_entry(7, lsn, lsn as i64);
+            engine
+                .apply_wal_entry_bytes(&entry.encode())
+                .expect("the entry must be applied");
+        }
+        assert_eq!(engine.applied_writer_key(7), 5);
+
+        let mut delete = WALEntry::new(1, "users".to_string(), 1, WALOperationType::Delete, vec![]);
+        delete.writer_epoch = 7;
+        delete.writer_lsn = 3;
+        let err = engine
+            .apply_wal_entry_bytes(&delete.encode())
+            .expect_err("a delete below the watermark must be refused");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryLsnRegression { expected, actual }) => {
+                assert_eq!(expected, 5);
+                assert_eq!(actual, 3);
+            }
+            other => panic!("expected a regression, got {other:?}"),
+        }
 
         engine.close_engine().unwrap();
     }
