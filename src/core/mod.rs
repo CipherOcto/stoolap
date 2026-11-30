@@ -37,7 +37,7 @@ pub use error::{Error, Result};
 pub use identifier::{identifier_rejection, is_valid_identifier, MAX_IDENTIFIER_LEN};
 pub use row::Row;
 pub use row_vec::{RowIdVec, RowVec};
-pub use schema::{ForeignKeyConstraint, Schema, SchemaBuilder, SchemaColumn};
+pub use schema::{ForeignKeyConstraint, Schema, SchemaBuilder, SchemaColumn, TableKind};
 pub use types::{DataType, ForeignKeyAction, IndexEntry, IndexType, IsolationLevel, Operator};
 pub use value::{
     decimal_to_bytes, parse_timestamp, stoolap_parse_bigint, stoolap_parse_decimal, Value,

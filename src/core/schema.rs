@@ -236,6 +236,44 @@ pub struct ForeignKeyConstraint {
     pub on_update: ForeignKeyAction,
 }
 
+/// What a table permits.
+///
+/// The kind is a property of the **schema**, so that "a revocation is never
+/// cleared" is a property of the data rather than of a write path: the
+/// reader refuses the destructive operations against an append-only table
+/// whatever the peer asks for.
+///
+/// See RFC-0978 §The requirements, R12.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TableKind {
+    /// The table's rows may be updated, deleted, truncated and dropped.
+    #[default]
+    Mutable,
+    /// The table's rows are only ever inserted. A replicated delete,
+    /// truncate and drop are refused against it.
+    AppendOnly,
+}
+
+impl TableKind {
+    /// The byte this kind is written as.
+    pub fn as_u8(self) -> u8 {
+        match self {
+            TableKind::Mutable => 0,
+            TableKind::AppendOnly => 1,
+        }
+    }
+
+    /// The kind a byte stands for. An unknown byte is a **mutable** table: a
+    /// kind that cannot be read is a kind that cannot refuse anything, and
+    /// the reader that refuses nothing is the reader that loses a row.
+    pub fn from_u8(byte: u8) -> TableKind {
+        match byte {
+            1 => TableKind::AppendOnly,
+            _ => TableKind::Mutable,
+        }
+    }
+}
+
 /// Table schema definition
 ///
 
@@ -252,6 +290,14 @@ pub struct Schema {
 
     /// Foreign key constraints
     pub foreign_keys: Vec<ForeignKeyConstraint>,
+
+    /// What the table permits.
+    ///
+    /// An append-only table's rows are only ever inserted: the reader
+    /// refuses a replicated delete, truncate and drop against it.
+    ///
+    /// See RFC-0978 §The requirements, R12.
+    pub kind: TableKind,
 
     /// Creation timestamp
     pub created_at: DateTime<Utc>,
@@ -317,6 +363,7 @@ impl Clone for Schema {
             table_name_lower: self.table_name_lower.clone(),
             columns: self.columns.clone(),
             foreign_keys: self.foreign_keys.clone(),
+            kind: self.kind,
             created_at: self.created_at,
             updated_at: self.updated_at,
             column_names_cache,
@@ -400,6 +447,7 @@ impl Schema {
             table_name_lower: name_lower,
             columns,
             foreign_keys,
+            kind: TableKind::Mutable,
             created_at: now,
             updated_at: now,
             column_names_cache,
@@ -481,6 +529,7 @@ impl Schema {
             table_name_lower: name_lower,
             columns,
             foreign_keys,
+            kind: TableKind::Mutable,
             created_at,
             updated_at,
             column_names_cache,
@@ -831,6 +880,7 @@ pub struct SchemaBuilder {
     table_name: String,
     columns: Vec<SchemaColumn>,
     foreign_keys: Vec<ForeignKeyConstraint>,
+    kind: TableKind,
 }
 
 impl SchemaBuilder {
@@ -840,7 +890,19 @@ impl SchemaBuilder {
             table_name: table_name.into(),
             columns: Vec::new(),
             foreign_keys: Vec::new(),
+            kind: TableKind::Mutable,
         }
+    }
+
+    /// Declare the table **append-only**: its rows are only ever inserted.
+    ///
+    /// A replicated delete, truncate and drop against an append-only table
+    /// are refused.
+    ///
+    /// See RFC-0978 §The requirements, R12.
+    pub fn append_only(mut self) -> Self {
+        self.kind = TableKind::AppendOnly;
+        self
     }
 
     /// Add a column
@@ -956,7 +1018,10 @@ impl SchemaBuilder {
 
     /// Build the schema
     pub fn build(self) -> Schema {
-        Schema::with_foreign_keys(self.table_name, self.columns, self.foreign_keys)
+        let mut schema =
+            Schema::with_foreign_keys(self.table_name, self.columns, self.foreign_keys);
+        schema.kind = self.kind;
+        schema
     }
 }
 

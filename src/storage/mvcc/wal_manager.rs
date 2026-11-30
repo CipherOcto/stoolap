@@ -160,6 +160,20 @@ impl WalFlags {
     pub const SNAPSHOT_COMPLETE: WalFlags = WalFlags(1 << 5);
     /// This is a WAL rotation marker
     pub const ROTATION_MARKER: WalFlags = WalFlags(1 << 6);
+    /// This entry **arrived from a peer**: it is a row a peer wrote, not one
+    /// this node wrote.
+    ///
+    /// The flag is what makes a row's provenance survive a restart. The
+    /// reader's own log holds both the rows the reader wrote and the rows a
+    /// peer sent, and after a restart the two are told apart by nothing else:
+    /// both carry the reader's local LSN, and both carry the reader's local
+    /// epoch.
+    ///
+    /// The flag is set by the **relay**, when a peer's entry is re-entered
+    /// into this node's own log. A row the reader wrote never carries it.
+    ///
+    /// See RFC-0978 §The requirements, R12.
+    pub const REMOTE: WalFlags = WalFlags(1 << 7);
 
     /// Create flags from raw byte
     pub fn from_byte(byte: u8) -> Self {

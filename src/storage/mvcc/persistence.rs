@@ -32,7 +32,7 @@ use crate::common::time_compat::{SystemTime, UNIX_EPOCH};
 
 use crate::common::{CompactArc, SmartString};
 use crate::core::{DataType, Error, IndexType, Result, Row, Schema, Value};
-use crate::storage::mvcc::version_store::RowVersion;
+use crate::storage::mvcc::version_store::{RowOrigin, RowVersion};
 use crate::storage::mvcc::wal_manager::{WALEntry, WALManager, WALOperationType};
 use crate::storage::PersistenceConfig;
 use octo_determin::{BigInt, DfpEncoding};
@@ -706,9 +706,20 @@ const ROW_VERSION_MAGIC_V2: [u8; 8] = [0x52, 0x56, 0x32, 0x00, 0x00, 0x00, 0x00,
 /// Value: 0x8000000000335652 as little-endian = "RV3\0" + padding + 0x80
 const ROW_VERSION_MAGIC_V3: [u8; 8] = [0x52, 0x56, 0x33, 0x00, 0x00, 0x00, 0x00, 0x80];
 
-/// Serialize a RowVersion to binary format (v3 - with the ordering key)
+/// Magic bytes for RowVersion format v4: 8 bytes representing a negative i64
 ///
-/// Format v3: magic(8) + txn_id(8) + deleted_at(8) + create_time(8) +
+/// v4 adds the row's **origin**: whether this node wrote the row, or a peer
+/// sent it. The origin is what lets the reader refuse a destructive
+/// operation that would remove a row the reader itself wrote.
+///
+/// Value: 0x8000000000345652 as little-endian = "RV4\0" + padding + 0x80
+const ROW_VERSION_MAGIC_V4: [u8; 8] = [0x52, 0x56, 0x34, 0x00, 0x00, 0x00, 0x00, 0x80];
+
+/// Serialize a RowVersion to binary format (v4 - with the origin)
+///
+/// Format v4: magic(8) + txn_id(8) + deleted_at(8) + create_time(8) +
+///            writer_epoch(8) + ordering_key(8) + origin(1) + values
+/// Format v3 (legacy): magic(8) + txn_id(8) + deleted_at(8) + create_time(8) +
 ///            writer_epoch(8) + ordering_key(8) + values
 /// Format v2 (legacy): magic(8) + txn_id(8) + deleted_at(8) + create_time(8) + values
 /// Format v1 (legacy): txn_id(8) + deleted_at(8) + row_id(8) + create_time(8) + values
@@ -717,11 +728,17 @@ const ROW_VERSION_MAGIC_V3: [u8; 8] = [0x52, 0x56, 0x33, 0x00, 0x00, 0x00, 0x00,
 /// entry's, and the entry's key is assigned when the entry is appended. The
 /// **installed** version takes its key from the entry that installed it, so
 /// the key is always present where the ordering rule needs it.
+///
+/// The origin is the row's provenance, and it is the one field the key cannot
+/// carry: after a restart the reader's own rows and the rows a peer sent
+/// both carry the reader's local LSN, and only the origin tells them apart.
+///
+/// See RFC-0978 §The requirements, R12.
 pub fn serialize_row_version(version: &RowVersion) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
 
-    // Magic bytes for v3 format
-    buf.extend_from_slice(&ROW_VERSION_MAGIC_V3);
+    // Magic bytes for v4 format
+    buf.extend_from_slice(&ROW_VERSION_MAGIC_V4);
 
     // Transaction ID
     buf.extend_from_slice(&version.txn_id.to_le_bytes());
@@ -737,6 +754,9 @@ pub fn serialize_row_version(version: &RowVersion) -> Result<Vec<u8>> {
     buf.extend_from_slice(&version.writer_epoch.to_le_bytes());
     buf.extend_from_slice(&version.ordering_key.to_le_bytes());
 
+    // Who wrote this version: this node, or a peer.
+    buf.push(version.origin.as_u8());
+
     // Data (Row - which is Vec<Value>)
     let values: Vec<&Value> = version.data.iter().collect();
     buf.extend_from_slice(&(values.len() as u32).to_le_bytes());
@@ -751,14 +771,20 @@ pub fn serialize_row_version(version: &RowVersion) -> Result<Vec<u8>> {
 
 /// Deserialize a RowVersion from binary format
 ///
-/// Supports v1 (with row_id), v2 (without row_id) and v3 (with the ordering
-/// key) formats. The v2 and v3 formats are detected by an 8-byte magic that
-/// represents a negative i64. Since v1 starts with txn_id (always positive),
-/// there's no collision risk.
+/// Supports v1 (with row_id), v2 (without row_id), v3 (with the ordering key)
+/// and v4 (with the origin) formats. The v2, v3 and v4 formats are detected by
+/// an 8-byte magic that represents a negative i64. Since v1 starts with
+/// txn_id (always positive), there's no collision risk.
 ///
 /// A v1 or v2 version carries no ordering key: it decodes with a key of zero,
-/// which means "no key" — the ordering rule has nothing to compare.
+/// which means "no key" — the ordering rule has nothing to compare. A version
+/// before v4 carries no origin either, and is attributed to the reader.
 pub fn deserialize_row_version(data: &[u8]) -> Result<RowVersion> {
+    // Check for v4 format (8-byte magic representing negative i64)
+    if data.len() >= 8 && data[0..8] == ROW_VERSION_MAGIC_V4 {
+        return deserialize_row_version_v4(data);
+    }
+
     // Check for v3 format (8-byte magic representing negative i64)
     if data.len() >= 8 && data[0..8] == ROW_VERSION_MAGIC_V3 {
         return deserialize_row_version_v3(data);
@@ -771,6 +797,80 @@ pub fn deserialize_row_version(data: &[u8]) -> Result<RowVersion> {
 
     // Fall back to v1 format (legacy with row_id)
     deserialize_row_version_v1(data)
+}
+
+/// Deserialize v4 format (with the origin)
+///
+/// Format v4: magic(8) + txn_id(8) + deleted_at(8) + create_time(8) +
+///            writer_epoch(8) + ordering_key(8) + origin(1) + values
+fn deserialize_row_version_v4(data: &[u8]) -> Result<RowVersion> {
+    if data.len() < 49 {
+        return Err(Error::internal("data too short for RowVersion v4"));
+    }
+
+    let mut pos = 8; // Skip 8-byte magic
+
+    // Transaction ID
+    let txn_id = i64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+
+    // Deleted at transaction ID
+    let deleted_at_txn_id = i64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+
+    // Create time
+    let create_time = i64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+
+    // The writer's epoch and the writer's LSN
+    let writer_epoch = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+    let ordering_key = u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+
+    // Who wrote this version
+    let origin = RowOrigin::from_u8(data[pos]);
+    pos += 1;
+
+    let values = deserialize_row_values(data, &mut pos)?;
+
+    Ok(RowVersion {
+        txn_id,
+        deleted_at_txn_id,
+        data: Row::from_values(values),
+        create_time,
+        writer_epoch,
+        ordering_key,
+        origin,
+    })
+}
+
+/// Read the value list of a row version, starting at `pos`.
+///
+/// The list is a count, then each value as a length and its bytes.
+fn deserialize_row_values(data: &[u8], pos: &mut usize) -> Result<Vec<Value>> {
+    if *pos + 4 > data.len() {
+        return Err(Error::internal("missing value count"));
+    }
+    let value_count = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap()) as usize;
+    *pos += 4;
+
+    let mut values = Vec::with_capacity(value_count);
+    for _ in 0..value_count {
+        if *pos + 4 > data.len() {
+            return Err(Error::internal("missing value length"));
+        }
+        let value_len = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap()) as usize;
+        *pos += 4;
+
+        if *pos + value_len > data.len() {
+            return Err(Error::internal("missing value data"));
+        }
+        let value = deserialize_value(&data[*pos..*pos + value_len])?;
+        *pos += value_len;
+        values.push(value);
+    }
+    Ok(values)
 }
 
 /// Deserialize v1 format (legacy with row_id - row_id is ignored)
@@ -828,6 +928,10 @@ fn deserialize_row_version_v1(data: &[u8]) -> Result<RowVersion> {
         // A v1 or v2 version carries no ordering key.
         writer_epoch: 0,
         ordering_key: 0,
+        // A version written before the origin existed is attributed to the
+        // reader: the reader is the writer that cannot be ruled out, and a
+        // row the reader may have written is a row the reader protects.
+        origin: RowOrigin::Local,
     })
 }
 
@@ -889,6 +993,10 @@ fn deserialize_row_version_v3(data: &[u8]) -> Result<RowVersion> {
         create_time,
         writer_epoch,
         ordering_key,
+        // A version written before the origin existed is attributed to the
+        // reader: the reader is the writer that cannot be ruled out, and a
+        // row the reader may have written is a row the reader protects.
+        origin: RowOrigin::Local,
     })
 }
 
@@ -942,6 +1050,10 @@ fn deserialize_row_version_v2(data: &[u8]) -> Result<RowVersion> {
         // A v1 or v2 version carries no ordering key.
         writer_epoch: 0,
         ordering_key: 0,
+        // A version written before the origin existed is attributed to the
+        // reader: the reader is the writer that cannot be ruled out, and a
+        // row the reader may have written is a row the reader protects.
+        origin: RowOrigin::Local,
     })
 }
 
@@ -1434,6 +1546,68 @@ mod tests {
         assert_eq!(deserialized.txn_id, 123);
         assert_eq!(deserialized.deleted_at_txn_id, 0);
         assert_eq!(deserialized.data.len(), 3);
+    }
+
+    #[test]
+    fn the_origin_survives_the_round_trip() {
+        // The origin is the row's provenance, and the provenance is what a
+        // restart must not lose: a row the reader wrote and a row a peer
+        // sent are told apart by nothing else.
+        //
+        // See RFC-0978 §The requirements, R12.
+        let mut version = RowVersion::new(
+            7,
+            Row::from_values(vec![Value::Integer(1), Value::text("a")]),
+        );
+        version.writer_epoch = 3;
+        version.ordering_key = 11;
+
+        let serialized = serialize_row_version(&version).unwrap();
+        let deserialized = deserialize_row_version(&serialized).unwrap();
+
+        assert_eq!(deserialized.txn_id, 7);
+        assert_eq!(deserialized.writer_epoch, 3);
+        assert_eq!(deserialized.ordering_key, 11);
+        assert_eq!(deserialized.data.len(), 2);
+        assert_eq!(
+            deserialized.origin,
+            RowOrigin::Local,
+            "a version written by this node is the reader's own"
+        );
+
+        // And the other way round: a row a peer sent stays a peer's.
+        let mut replicated = version.clone();
+        replicated.origin = RowOrigin::Replicated;
+        let serialized = serialize_row_version(&replicated).unwrap();
+        let deserialized = deserialize_row_version(&serialized).unwrap();
+        assert_eq!(
+            deserialized.origin,
+            RowOrigin::Replicated,
+            "a row a peer sent is not the reader's own"
+        );
+    }
+
+    #[test]
+    fn a_version_written_before_the_origin_existed_is_the_readers() {
+        // A version from before the origin was recorded carries no origin at
+        // all. It is attributed to the reader: the reader is the writer that
+        // cannot be ruled out, and a row the reader may have written is a
+        // row the reader protects.
+        //
+        // See RFC-0978 §The requirements, R12.
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&[0x52, 0x56, 0x33, 0x00, 0x00, 0x00, 0x00, 0x80]);
+        legacy.extend_from_slice(&9i64.to_le_bytes());
+        legacy.extend_from_slice(&0i64.to_le_bytes());
+        legacy.extend_from_slice(&123i64.to_le_bytes());
+        legacy.extend_from_slice(&2u64.to_le_bytes());
+        legacy.extend_from_slice(&5u64.to_le_bytes());
+        // A row with no values.
+        legacy.extend_from_slice(&0u32.to_le_bytes());
+
+        let deserialized = deserialize_row_version(&legacy).unwrap();
+        assert_eq!(deserialized.txn_id, 9);
+        assert_eq!(deserialized.origin, RowOrigin::Local);
     }
 
     #[test]

@@ -179,6 +179,15 @@ impl Executor {
         // Build schema from column definitions
         let mut schema_builder = SchemaBuilder::new(table_name.as_str());
 
+        // An **append-only** table's rows are only ever inserted. The kind
+        // travels with the schema, so a reader learns it from the replicated
+        // DDL and refuses the destructive operations against the table.
+        //
+        // See RFC-0978 §The requirements, R12.
+        if stmt.append_only {
+            schema_builder = schema_builder.append_only();
+        }
+
         // Pre-scan table constraints for composite-PK column names so we
         // can mark each participating column as primary_key = true when
         // it is added to the schema. Without this propagation, the

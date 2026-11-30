@@ -104,6 +104,51 @@ pub struct GroupedAggregateResult {
     pub aggregate_values: Vec<Value>,
 }
 
+/// Who wrote a row version.
+///
+/// The origin is the row's **provenance**: whether the row is one this node
+/// wrote, or one a peer sent. It is the fact that lets the reader refuse a
+/// destructive operation that would remove a row the reader itself holds.
+///
+/// It is **not** the same fact as the ordering key. The key says where a
+/// write sits in a writer's order; the origin says **whose** write it was.
+/// A key cannot carry the origin: a row the reader wrote carries the
+/// reader's own local LSN after a restart, and a relayed row carries the
+/// reader's local LSN too, so the two are indistinguishable by their key.
+///
+/// See RFC-0978 §The requirements, R12.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RowOrigin {
+    /// This node wrote the row. A destructive operation that would remove it
+    /// is refused.
+    #[default]
+    Local,
+    /// A peer wrote the row. The reader holds it, but the reader did not
+    /// write it.
+    Replicated,
+}
+
+impl RowOrigin {
+    /// The byte this origin is written as.
+    pub fn as_u8(self) -> u8 {
+        match self {
+            RowOrigin::Local => 0,
+            RowOrigin::Replicated => 1,
+        }
+    }
+
+    /// The origin a byte stands for. An unknown byte is **not** silently
+    /// read as "local": a row whose origin cannot be read is attributed to
+    /// the reader, because the reader is the writer that cannot be ruled
+    /// out.
+    pub fn from_u8(byte: u8) -> RowOrigin {
+        match byte {
+            1 => RowOrigin::Replicated,
+            _ => RowOrigin::Local,
+        }
+    }
+}
+
 /// Represents a specific version of a row with complete data
 ///
 
@@ -134,6 +179,14 @@ pub struct RowVersion {
     ///
     /// See RFC-0978 §The requirements, R3 and R19.
     pub writer_epoch: u64,
+    /// Who wrote this version: this node, or a peer.
+    ///
+    /// The origin is stamped by the node that **installs** the version, not
+    /// by the node that wrote the entry: a row that arrives from a peer is
+    /// the reader's to hold, but it is not the reader's own.
+    ///
+    /// See RFC-0978 §The requirements, R12.
+    pub origin: RowOrigin,
 }
 
 impl RowVersion {
@@ -146,6 +199,7 @@ impl RowVersion {
             create_time: get_fast_timestamp(),
             ordering_key: 0,
             writer_epoch: 0,
+            origin: RowOrigin::Local,
         }
     }
 
@@ -170,6 +224,7 @@ impl RowVersion {
             create_time,
             ordering_key: 0,
             writer_epoch: 0,
+            origin: RowOrigin::Local,
         }
     }
 
@@ -182,6 +237,7 @@ impl RowVersion {
             create_time: get_fast_timestamp(),
             ordering_key: 0,
             writer_epoch: 0,
+            origin: RowOrigin::Local,
         }
     }
 
@@ -195,6 +251,7 @@ impl RowVersion {
             create_time,
             ordering_key: 0,
             writer_epoch: 0,
+            origin: RowOrigin::Local,
         }
     }
 
@@ -1203,6 +1260,11 @@ impl VersionStore {
                         // never from here — see `install_replicated_version`.
                         ordering_key: 0,
                         writer_epoch: 0,
+                        // Nor does it store the origin: the arena holds the
+                        // row's bytes, not who wrote them. The chain holds
+                        // both, and the chain is what the origin is read
+                        // from.
+                        origin: RowOrigin::Local,
                     });
                 }
             }
@@ -1241,6 +1303,7 @@ impl VersionStore {
                 // version.
                 ordering_key: chain.version.ordering_key,
                 writer_epoch: chain.version.writer_epoch,
+                origin: chain.version.origin,
             });
         }
 
@@ -4722,6 +4785,13 @@ impl VersionStore {
         version.writer_epoch = writer_epoch;
         version.ordering_key = ordering_key;
 
+        // A row a peer sent is the reader's to hold, but it is not the
+        // reader's own: the origin says so, and the origin is what lets the
+        // reader refuse a destructive operation aimed at a row it wrote.
+        //
+        // See RFC-0978 §The requirements, R12.
+        version.origin = RowOrigin::Replicated;
+
         let installed = {
             let versions = self.versions.read();
             versions.get(row_id).map(|chain| chain.version.clone())
@@ -4732,41 +4802,169 @@ impl VersionStore {
             return InstallOutcome::Installed;
         };
 
+        let same_content =
+            installed.data == version.data && installed.is_deleted() == version.is_deleted();
+
+        if let Some(outcome) =
+            Self::order_against_installed(&installed, writer_epoch, ordering_key, same_content)
+        {
+            return outcome;
+        }
+
+        self.apply_recovered_version(row_id, version);
+        InstallOutcome::Installed
+    }
+
+    /// The ordering rule, as a decision.
+    ///
+    /// The rule compares the arriving write's key with the installed
+    /// version's key. The two keys are only comparable within one writer's
+    /// number space, so a key from another writer is a **conflict** and not
+    /// an ordering.
+    ///
+    /// `None` is the answer "install it": the arriving write is newer than
+    /// the installed one, or one of the two carries no key at all.
+    ///
+    /// See RFC-0978 §The requirements, R3, R4, R5 and R6.
+    fn order_against_installed(
+        installed: &RowVersion,
+        writer_epoch: u64,
+        ordering_key: u64,
+        same_content: bool,
+    ) -> Option<InstallOutcome> {
         let installed_key = installed.ordering_key;
 
         // A version with no key is older than any version with one: the
         // reader's own rows carry no key, and a peer's keyed version
         // supersedes them.
-        if ordering_key != 0 && installed_key != 0 {
-            if installed.writer_epoch != writer_epoch {
-                // Two writers for one table. Their keys are in two different
-                // number spaces, and neither is older than the other, so
-                // there is no ordering to apply. The reader refuses and
-                // reports rather than picking one.
-                return InstallOutcome::Conflict {
-                    installed_key,
-                    installed_epoch: installed.writer_epoch,
-                };
-            }
-            if ordering_key < installed_key {
-                return InstallOutcome::Regression { installed_key };
-            }
-            if ordering_key == installed_key {
-                let same_content = installed.data == version.data
-                    && installed.is_deleted() == version.is_deleted();
-                return if same_content {
-                    InstallOutcome::Replay
-                } else {
-                    InstallOutcome::Conflict {
-                        installed_key,
-                        installed_epoch: installed.writer_epoch,
-                    }
-                };
-            }
+        if ordering_key == 0 || installed_key == 0 {
+            return None;
         }
 
-        self.apply_recovered_version(row_id, version);
+        if installed.writer_epoch != writer_epoch {
+            // Two writers for one table. Their keys are in two different
+            // number spaces, and neither is older than the other, so
+            // there is no ordering to apply. The reader refuses and
+            // reports rather than picking one.
+            return Some(InstallOutcome::Conflict {
+                installed_key,
+                installed_epoch: installed.writer_epoch,
+            });
+        }
+        if ordering_key < installed_key {
+            return Some(InstallOutcome::Regression { installed_key });
+        }
+        if ordering_key == installed_key {
+            return Some(if same_content {
+                InstallOutcome::Replay
+            } else {
+                InstallOutcome::Conflict {
+                    installed_key,
+                    installed_epoch: installed.writer_epoch,
+                }
+            });
+        }
+        None
+    }
+
+    /// Install a peer's **delete** of a row, under the ordering rule.
+    ///
+    /// The delete obeys the same rule as an insert: a delete whose key is
+    /// older than the installed version's is a **regression** and is refused;
+    /// a delete at the installed version's own key is a **replay** when the
+    /// row is already gone and a **conflict** when it is not; a delete from
+    /// another writer is not orderable and is reported.
+    ///
+    /// The tombstone carries the **origin** of the delete — a peer's — and the
+    /// **key** of the write that produced it. Without the key the tombstone
+    /// would look like a row the reader wrote, and the reader would then
+    /// protect a row that a peer deleted, and refuse the next delete of it.
+    ///
+    /// See RFC-0978 §The requirements, R3 and R12.
+    pub fn install_replicated_delete(
+        &self,
+        row_id: i64,
+        txn_id: i64,
+        writer_epoch: u64,
+        ordering_key: u64,
+    ) -> InstallOutcome {
+        let installed = {
+            let versions = self.versions.read();
+            versions.get(row_id).map(|chain| chain.version.clone())
+        };
+
+        let Some(installed) = installed else {
+            // The row is not here. The delete still installs: it is the
+            // writer's word that the row is gone, and a reader that holds
+            // no row holds nothing to remove.
+            self.mark_deleted_with_origin(
+                row_id,
+                txn_id,
+                RowOrigin::Replicated,
+                writer_epoch,
+                ordering_key,
+            );
+            return InstallOutcome::Installed;
+        };
+
+        // The content of a delete is the fact that the row is gone.
+        let same_content = installed.is_deleted();
+
+        if let Some(outcome) =
+            Self::order_against_installed(&installed, writer_epoch, ordering_key, same_content)
+        {
+            return outcome;
+        }
+
+        self.mark_deleted_with_origin(
+            row_id,
+            txn_id,
+            RowOrigin::Replicated,
+            writer_epoch,
+            ordering_key,
+        );
         InstallOutcome::Installed
+    }
+
+    /// Who wrote the row at `row_id`.
+    ///
+    /// The origin is read from the **version chain**, never from the arena:
+    /// the arena holds the row's bytes, not who wrote them.
+    ///
+    /// See RFC-0978 §The requirements, R12.
+    pub fn row_origin(&self, row_id: i64) -> Option<RowOrigin> {
+        let versions = self.versions.read();
+        versions.get(row_id).map(|chain| chain.version.origin)
+    }
+
+    /// Whether the row at `row_id` is one **the reader wrote**.
+    ///
+    /// A row the reader wrote is one whose origin is local. A row that is
+    /// already deleted is not one the reader wrote now: the row is gone, and
+    /// a peer's delete of a row that is already gone removes nothing.
+    ///
+    /// See RFC-0978 §The requirements, R12.
+    pub fn holds_reader_written_row(&self, row_id: i64) -> bool {
+        let versions = self.versions.read();
+        match versions.get(row_id) {
+            Some(chain) => chain.version.origin == RowOrigin::Local && !chain.version.is_deleted(),
+            None => false,
+        }
+    }
+
+    /// Whether the table holds **any** row the reader wrote.
+    ///
+    /// This is the question a truncate and a drop ask: they do not name a
+    /// row, they take the table, and the table may hold rows the reader
+    /// wrote.
+    ///
+    /// See RFC-0978 §The requirements, R12.
+    pub fn holds_reader_written_rows(&self) -> bool {
+        let versions = self.versions.read();
+        let holds_one = versions
+            .values()
+            .any(|chain| chain.version.origin == RowOrigin::Local && !chain.version.is_deleted());
+        holds_one
     }
 
     /// Whether the row already holds this content.
@@ -4876,6 +5074,26 @@ impl VersionStore {
     /// This creates a deleted version for the row during recovery.
     /// Also removes the row from any existing indexes.
     pub fn mark_deleted(&self, row_id: i64, txn_id: i64) {
+        self.mark_deleted_with_origin(row_id, txn_id, RowOrigin::Local, 0, 0);
+    }
+
+    /// Mark a row as deleted, and say who wrote the delete.
+    ///
+    /// The origin is the row's provenance, and the key is the ordering key of
+    /// the write that produced the tombstone. A delete that came from a peer
+    /// carries that peer's key, so the tombstone sits in the writer's order
+    /// like any other version — and so it is not mistaken for a row the
+    /// reader wrote.
+    ///
+    /// See RFC-0978 §The requirements, R3 and R12.
+    pub fn mark_deleted_with_origin(
+        &self,
+        row_id: i64,
+        txn_id: i64,
+        origin: RowOrigin,
+        writer_epoch: u64,
+        ordering_key: u64,
+    ) {
         // Get the old row data for index removal BEFORE creating the deleted version
         let old_row = self
             .get_visible_version(row_id, txn_id)
@@ -4892,8 +5110,9 @@ impl VersionStore {
                 .unwrap_or(0),
             // A local delete carries no ordering key: the key belongs to the
             // WAL entry, and it is stamped on the installed version.
-            ordering_key: 0,
-            writer_epoch: 0,
+            ordering_key,
+            writer_epoch,
+            origin,
         };
         self.add_version(row_id, deleted_version);
 

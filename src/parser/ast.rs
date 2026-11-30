@@ -1630,6 +1630,11 @@ pub struct CreateTableStatement {
     pub table_constraints: Vec<TableConstraint>,
     /// Optional SELECT statement for CREATE TABLE ... AS SELECT
     pub as_select: Option<Box<SelectStatement>>,
+    /// Whether the table is **append-only**: its rows are only ever
+    /// inserted.
+    ///
+    /// See RFC-0978 §The requirements, R12.
+    pub append_only: bool,
 }
 
 impl fmt::Display for CreateTableStatement {
@@ -1655,6 +1660,9 @@ impl fmt::Display for CreateTableStatement {
             result.push_str(&constraints.join(", "));
         }
         result.push(')');
+        if self.append_only {
+            result.push_str(" APPEND ONLY");
+        }
         write!(f, "{}", result)
     }
 }
@@ -2389,6 +2397,7 @@ mod tests {
             token: make_token(TokenType::Keyword, "CREATE"),
             table_name: Identifier::new(make_token(TokenType::Identifier, "users"), "users"),
             if_not_exists: true,
+            append_only: false,
             columns: vec![
                 ColumnDefinition {
                     name: Identifier::new(make_token(TokenType::Identifier, "id"), "id"),

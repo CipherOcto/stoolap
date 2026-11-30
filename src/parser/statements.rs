@@ -1381,6 +1381,7 @@ impl Parser {
                 columns: Vec::new(),
                 table_constraints: Vec::new(),
                 as_select: Some(Box::new(select_stmt)),
+                append_only: false,
             });
         }
 
@@ -1399,6 +1400,25 @@ impl Parser {
             return None;
         }
 
+        // An optional **APPEND ONLY** clause: the table's rows are only ever
+        // inserted, and the reader refuses a replicated delete, truncate and
+        // drop against it.
+        //
+        // The word "append" is not a reserved keyword: it is read from the
+        // token's text, so a table or a column may still be called
+        // "append".
+        //
+        // See RFC-0978 §The requirements, R12.
+        let append_only = if self.peek_token.literal.eq_ignore_ascii_case("append") {
+            self.next_token();
+            if !self.expect_keyword("ONLY") {
+                return None;
+            }
+            true
+        } else {
+            false
+        };
+
         Some(CreateTableStatement {
             token,
             table_name,
@@ -1406,6 +1426,7 @@ impl Parser {
             columns,
             table_constraints,
             as_select: None,
+            append_only,
         })
     }
 
@@ -2961,6 +2982,31 @@ mod tests {
         let result =
             parse_stmt("CREATE TABLE emb (id INTEGER, embedding VECTOR(128) QUANTIZE = PQ(8))");
         assert!(result.is_some(), "Failed to parse VECTOR QUANTIZE = PQ(8)");
+    }
+
+    #[test]
+    fn test_parse_create_table_append_only() {
+        // The table's kind is declared in the DDL, and it travels with the
+        // schema: a reader learns from the replicated DDL that the table's
+        // rows are only ever inserted.
+        //
+        // See RFC-0978 §The requirements, R12.
+        let stmt = parse_stmt("CREATE TABLE revocations (id INTEGER) APPEND ONLY").unwrap();
+        match stmt {
+            Statement::CreateTable(create) => {
+                assert!(create.append_only, "the table must be append-only");
+            }
+            _ => panic!("expected CreateTableStatement"),
+        }
+
+        // And a table that says nothing is a mutable one.
+        let stmt = parse_stmt("CREATE TABLE users (id INTEGER)").unwrap();
+        match stmt {
+            Statement::CreateTable(create) => {
+                assert!(!create.append_only, "the table must be mutable");
+            }
+            _ => panic!("expected CreateTableStatement"),
+        }
     }
 
     #[test]

@@ -75,8 +75,8 @@ pub use table::MVCCTable;
 pub use timestamp::get_fast_timestamp;
 pub use transaction::{MvccTransaction, TransactionEngineOperations, TransactionState};
 pub use version_store::{
-    clear_version_map_pools, AggregateOp, AggregateResult, InstallOutcome, RowIndex, RowVersion,
-    TransactionVersionStore, VersionStore, VisibilityChecker, WriteSetEntry,
+    clear_version_map_pools, AggregateOp, AggregateResult, InstallOutcome, RowIndex, RowOrigin,
+    RowVersion, TransactionVersionStore, VersionStore, VisibilityChecker, WriteSetEntry,
 };
 pub use wal_manager::{
     CheckpointMetadata, LogGap, WALEntry, WALManager, WALOperationType, DEFAULT_WAL_BUFFER_SIZE,

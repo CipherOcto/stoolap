@@ -41,15 +41,17 @@ fn to_lowercase_cow(s: &str) -> Cow<'_, str> {
 
 use super::file_lock::FileLock;
 
-use crate::core::{DataType, Error, ForeignKeyConstraint, IsolationLevel, Result, Schema};
+use crate::core::{
+    DataType, Error, ForeignKeyConstraint, IsolationLevel, Result, Schema, TableKind,
+};
 use crate::storage::config::Config;
-use crate::storage::mvcc::wal_manager::WALOperationType;
+use crate::storage::mvcc::wal_manager::{WALOperationType, WalFlags};
 #[cfg(test)]
 use crate::storage::mvcc::VisibilityChecker;
 use crate::storage::mvcc::{
     AppliedKeys, HeldWriterState, InstallOutcome, KeyOutcome, LogGap, MVCCTable, MvccTransaction,
-    PersistenceManager, PkIndex, RowVersion, TransactionEngineOperations, TransactionRegistry,
-    TransactionVersionStore, VersionStore, INVALID_TRANSACTION_ID,
+    PersistenceManager, PkIndex, RowOrigin, RowVersion, TransactionEngineOperations,
+    TransactionRegistry, TransactionVersionStore, VersionStore, INVALID_TRANSACTION_ID,
 };
 use crate::storage::traits::{Engine, Index, Table, Transaction};
 
@@ -1032,6 +1034,42 @@ impl MVCCEngine {
             WALOperationType::DropTable => {
                 let table_name = entry.table_name.to_lowercase();
 
+                if mode == ApplyMode::Replicated {
+                    // A drop takes the **whole table**, and the table may hold
+                    // rows the reader wrote. A peer that sends a drop does
+                    // not get to take them.
+                    //
+                    // The refusal is reported, and the table stays as it is.
+                    //
+                    // See RFC-0978 §The requirements, R12.
+                    if let Ok(store) = self.get_version_store(&table_name) {
+                        // An **append-only** table refuses the drop
+                        // outright: its rows are only ever inserted, and a
+                        // drop would take every one of them.
+                        //
+                        // See RFC-0978 §The requirements, R12.
+                        if store.schema().kind == TableKind::AppendOnly {
+                            return Err(Error::WalEntryDestructiveRefused {
+                                table: table_name,
+                                operation: "DropTable".to_string(),
+                                detail: "the table is append-only, and a replicated drop may not \
+                                         take it"
+                                    .to_string(),
+                            });
+                        }
+                        if store.holds_reader_written_rows() {
+                            return Err(Error::WalEntryDestructiveRefused {
+                                table: table_name,
+                                operation: "DropTable".to_string(),
+                                detail:
+                                    "the table holds rows this reader wrote, and a replicated drop \
+                                     may not remove them"
+                                        .to_string(),
+                            });
+                        }
+                    }
+                }
+
                 // Remove schema, strip FK references from child tables, and remove version store.
                 // Must strip FK references before removing schema, same as drop_table_internal.
                 {
@@ -1292,11 +1330,23 @@ impl MVCCEngine {
                     // replace a newer version, and the reader would not know
                     // it had lost one.
                     //
-                    // See RFC-0978 §The requirements, R3.
+                    // The recovered version also carries the row's
+                    // **origin**, taken from the entry's flag: an entry a
+                    // peer sent is a row the reader did not write, and one
+                    // this node wrote is a row it did. The key cannot say
+                    // this — after a restart both carry the reader's local
+                    // LSN.
+                    //
+                    // See RFC-0978 §The requirements, R3 and R12.
                     if entry.writer_lsn != 0 {
                         row_version.ordering_key = entry.writer_lsn;
                         row_version.writer_epoch = entry.writer_epoch;
                     }
+                    row_version.origin = if entry.flags.contains(WalFlags::REMOTE) {
+                        RowOrigin::Replicated
+                    } else {
+                        RowOrigin::Local
+                    };
                     store.apply_recovered_version(entry.row_id, row_version);
                 }
             }
@@ -1305,13 +1355,48 @@ impl MVCCEngine {
                 let table_name = entry.table_name.to_lowercase();
                 match self.get_version_store(&table_name) {
                     Ok(store) => {
-                        // The ordering rule applies to a delete too: a delete
-                        // that is older than the installed version must not
-                        // remove the row that version installed.
-                        //
-                        // See RFC-0978 §The requirements, R3.
-                        if mode == ApplyMode::Replicated && entry.writer_lsn != 0 {
-                            // The **watermark** is checked first, and for the
+                        if mode == ApplyMode::Replicated {
+                            // An **append-only** table refuses the delete
+                            // outright: its rows are only ever inserted,
+                            // and no peer's delete may clear one.
+                            //
+                            // See RFC-0978 §The requirements, R12.
+                            if store.schema().kind == TableKind::AppendOnly {
+                                return Err(Error::WalEntryDestructiveRefused {
+                                    table: table_name,
+                                    operation: "Delete".to_string(),
+                                    detail: "the table is append-only, and a replicated delete \
+                                             may not remove a row from it"
+                                        .to_string(),
+                                });
+                            }
+
+                            // The reader's own rows are **not** the peer's to
+                            // remove. A peer that sends a delete for a row
+                            // this reader wrote is asking the reader to
+                            // destroy a fact of its own, and the reader
+                            // refuses: the refusal is reported, and the row
+                            // stays.
+                            //
+                            // The check is on the row's **origin**, not on
+                            // its key: the key says where the row sits in a
+                            // writer's order, and the origin says whose write
+                            // it was.
+                            //
+                            // See RFC-0978 §The requirements, R12.
+                            if store.holds_reader_written_row(entry.row_id) {
+                                return Err(Error::WalEntryDestructiveRefused {
+                                    table: table_name,
+                                    operation: "Delete".to_string(),
+                                    detail: format!(
+                                        "the row was written by this reader, and a replicated \
+                                         delete may not remove it (row {})",
+                                        entry.row_id
+                                    ),
+                                });
+                            }
+
+                            // The **watermark** is checked next, and for the
                             // same reason a row's is: an entry at or below it
                             // says something the reader has already passed,
                             // and if the reader does not hold the delete, then
@@ -1321,58 +1406,106 @@ impl MVCCEngine {
                             // and a replay is a no-op.
                             //
                             // See RFC-0978 §The requirements, R4.
-                            let watermark = self
-                                .applied_keys
-                                .lock()
-                                .unwrap()
-                                .watermark(entry.writer_epoch);
-                            if entry.writer_lsn <= watermark {
-                                // An entry at the installed version's own key
-                                // is decided by the ordering checks below,
-                                // and this one must not take that away.
-                                let at_the_installed_key = matches!(
-                                    store.installed_ordering_key(entry.row_id),
-                                    Some((epoch, key))
-                                        if epoch == entry.writer_epoch && key == entry.writer_lsn
-                                );
-                                if !at_the_installed_key {
-                                    if !store.is_deleted(entry.row_id) {
-                                        return Err(Error::WalEntryLsnRegression {
-                                            expected: watermark,
-                                            actual: entry.writer_lsn,
-                                        });
+                            if entry.writer_lsn != 0 {
+                                let watermark = self
+                                    .applied_keys
+                                    .lock()
+                                    .unwrap()
+                                    .watermark(entry.writer_epoch);
+                                if entry.writer_lsn <= watermark {
+                                    // An entry at the installed version's own
+                                    // key is decided by the ordering rule
+                                    // below, and this check must not take
+                                    // that away.
+                                    let at_the_installed_key = matches!(
+                                        store.installed_ordering_key(entry.row_id),
+                                        Some((epoch, key))
+                                            if epoch == entry.writer_epoch
+                                                && key == entry.writer_lsn
+                                    );
+                                    if !at_the_installed_key {
+                                        if !store.is_deleted(entry.row_id) {
+                                            return Err(Error::WalEntryLsnRegression {
+                                                expected: watermark,
+                                                actual: entry.writer_lsn,
+                                            });
+                                        }
+                                        // The delete is already installed: a
+                                        // no-op.
+                                        return Ok(());
                                     }
-                                    // The delete is already installed: a
-                                    // no-op.
-                                    return Ok(());
                                 }
                             }
 
-                            if let Some((installed_epoch, installed_key)) =
-                                store.installed_ordering_key(entry.row_id)
-                            {
-                                if installed_key != 0 {
-                                    if installed_epoch != entry.writer_epoch {
-                                        return Err(Error::WalEntryKeyConflict {
-                                            table: table_name,
-                                            detail: format!(
-                                                "the delete's writer epoch ({}) and the installed \
-                                                 version's ({installed_epoch}) are not the same \
-                                                 writer, so neither is older than the other",
-                                                entry.writer_epoch
-                                            ),
-                                        });
-                                    }
-                                    if entry.writer_lsn < installed_key {
-                                        return Err(Error::WalEntryLsnRegression {
-                                            expected: installed_key,
-                                            actual: entry.writer_lsn,
-                                        });
-                                    }
+                            // The tombstone is installed under the **ordering
+                            // rule**, exactly as an insert is: a delete that
+                            // is older than the installed version is a
+                            // regression, and a delete at the installed
+                            // version's own key is a replay when the row is
+                            // already gone and a conflict when it is not.
+                            //
+                            // The tombstone carries the delete's **key** and
+                            // its **origin**. Without them the tombstone
+                            // would look like a row the reader wrote, and
+                            // the reader would protect a row a peer deleted.
+                            //
+                            // See RFC-0978 §The requirements, R3 and R12.
+                            let outcome = store.install_replicated_delete(
+                                entry.row_id,
+                                entry.txn_id,
+                                entry.writer_epoch,
+                                entry.writer_lsn,
+                            );
+                            match outcome {
+                                InstallOutcome::Installed | InstallOutcome::Replay => {}
+                                InstallOutcome::Regression { installed_key } => {
+                                    return Err(Error::WalEntryLsnRegression {
+                                        expected: installed_key,
+                                        actual: entry.writer_lsn,
+                                    });
+                                }
+                                InstallOutcome::Conflict {
+                                    installed_key,
+                                    installed_epoch,
+                                } => {
+                                    return Err(Error::WalEntryKeyConflict {
+                                        table: table_name,
+                                        detail: format!(
+                                            "the delete's key ({epoch}/{key}) and the installed \
+                                             version's key ({installed_epoch}/{installed_key}) \
+                                             are not orderable, or name different content",
+                                            epoch = entry.writer_epoch,
+                                            key = entry.writer_lsn
+                                        ),
+                                    });
                                 }
                             }
+                        } else {
+                            // The recovery path replays this node's own log.
+                            // The tombstone takes the key of the entry that
+                            // produced it, and the origin of that entry: an
+                            // entry a peer sent carries the **remote** flag,
+                            // and a row this node wrote does not.
+                            //
+                            // See RFC-0978 §The requirements, R3 and R12.
+                            let origin = if entry.flags.contains(WalFlags::REMOTE) {
+                                RowOrigin::Replicated
+                            } else {
+                                RowOrigin::Local
+                            };
+                            let (writer_epoch, ordering_key) = if entry.writer_lsn != 0 {
+                                (entry.writer_epoch, entry.writer_lsn)
+                            } else {
+                                (0, 0)
+                            };
+                            store.mark_deleted_with_origin(
+                                entry.row_id,
+                                entry.txn_id,
+                                origin,
+                                writer_epoch,
+                                ordering_key,
+                            );
                         }
-                        store.mark_deleted(entry.row_id, entry.txn_id);
                     }
                     Err(e) => {
                         if mode == ApplyMode::Replicated {
@@ -1429,8 +1562,58 @@ impl MVCCEngine {
                 // During WAL recovery there are no concurrent transactions,
                 // so truncate_all() will always succeed.
                 let table_name = entry.table_name.to_lowercase();
-                if let Ok(store) = self.get_version_store(&table_name) {
-                    let _ = store.truncate_all();
+                match self.get_version_store(&table_name) {
+                    Ok(store) => {
+                        if mode == ApplyMode::Replicated {
+                            // An **append-only** table refuses the truncate
+                            // outright: its rows are only ever inserted, and
+                            // a truncate would take every one of them.
+                            //
+                            // See RFC-0978 §The requirements, R12.
+                            if store.schema().kind == TableKind::AppendOnly {
+                                return Err(Error::WalEntryDestructiveRefused {
+                                    table: table_name,
+                                    operation: "TruncateTable".to_string(),
+                                    detail: "the table is append-only, and a replicated truncate \
+                                             may not empty it"
+                                        .to_string(),
+                                });
+                            }
+
+                            // A truncate takes the **whole table**, and the
+                            // table may hold rows the reader wrote. A peer
+                            // that sends a truncate does not get to take them.
+                            //
+                            // The refusal is reported, and the table stays as
+                            // it is.
+                            //
+                            // See RFC-0978 §The requirements, R12.
+                            if store.holds_reader_written_rows() {
+                                return Err(Error::WalEntryDestructiveRefused {
+                                    table: table_name,
+                                    operation: "TruncateTable".to_string(),
+                                    detail:
+                                        "the table holds rows this reader wrote, and a replicated \
+                                         truncate may not remove them"
+                                            .to_string(),
+                                });
+                            }
+                        }
+                        let _ = store.truncate_all();
+                    }
+                    Err(e) => {
+                        if mode == ApplyMode::Replicated {
+                            return Err(Error::WalEntrySchemaDrift {
+                                table: table_name,
+                                detail: e.to_string(),
+                            });
+                        }
+                        tracing::warn!(
+                            table = %table_name,
+                            error = %e,
+                            "recovery: skipping a truncate for a table this engine does not have"
+                        );
+                    }
                 }
             }
             // Vector operations - handled by vector-specific recovery
@@ -1726,11 +1909,24 @@ impl MVCCEngine {
             }
         }
 
-        Ok(Schema::with_foreign_keys(
-            &table_name,
-            columns,
-            foreign_keys,
-        ))
+        // The table's **kind** is the last byte, and it is optional: a
+        // schema written before the kind existed carries none, and a schema
+        // written before it carries none either. A schema with no kind is a
+        // mutable one.
+        //
+        // The byte is at the end on purpose: a reader that does not know
+        // the kind stops before it, and a reader that does knows it.
+        //
+        // See RFC-0978 §The requirements, R12.
+        let kind = if pos < data.len() {
+            TableKind::from_u8(data[pos])
+        } else {
+            TableKind::Mutable
+        };
+
+        let mut schema = Schema::with_foreign_keys(&table_name, columns, foreign_keys);
+        schema.kind = kind;
+        Ok(schema)
     }
 
     /// Closes the engine (inherent method)
@@ -2143,6 +2339,11 @@ impl MVCCEngine {
             buf.push(fk.on_delete.as_u8());
             buf.push(fk.on_update.as_u8());
         }
+
+        // The table's **kind**, last.
+        //
+        // See RFC-0978 §The requirements, R12.
+        buf.push(schema.kind.as_u8());
 
         buf
     }
@@ -3932,7 +4133,7 @@ impl MVCCEngine {
         // integrity check covers both. The header holds the bytes that select
         // the parse (the flags) and the order (the LSN), so a check over the
         // data alone leaves them free to be changed without detection.
-        let wal_entry = crate::storage::mvcc::wal_manager::WALEntry::decode(
+        let mut wal_entry = crate::storage::mvcc::wal_manager::WALEntry::decode(
             &entry[..WAL_HEADER_SIZE as usize],
             &entry[WAL_HEADER_SIZE as usize..],
         )
@@ -3951,6 +4152,18 @@ impl MVCCEngine {
         let mut durable = false;
         // The writer's key, taken before the entry is moved into the append.
         let (writer_epoch, writer_lsn) = (wal_entry.writer_epoch, wal_entry.writer_lsn);
+        // The entry is marked **remote** before it is re-entered into this
+        // node's own log. The mark is what tells a restart which rows in
+        // this log a peer wrote and which this node wrote: both carry the
+        // reader's local LSN, so nothing else in the log says so.
+        //
+        // The payload is not touched: the bytes a peer signed are the bytes
+        // that are stored, and an integrity check over them stays valid.
+        //
+        // See RFC-0978 §The requirements, R12.
+        let mut relay_flags = wal_entry.flags;
+        relay_flags.set(WalFlags::REMOTE);
+        wal_entry.flags = relay_flags;
         if let Some(pm) = self.persistence.as_ref().as_ref() {
             if pm.is_enabled() {
                 // Assign a new local LSN and persist to WAL files.
@@ -4740,6 +4953,9 @@ impl EngineOperations {
                     // its key from the entry that installed it.
                     ordering_key: 0,
                     writer_epoch: 0,
+                    // This node wrote the row: the entry is in this node's
+                    // own log, and nothing a peer sent is here.
+                    origin: RowOrigin::Local,
                 };
 
                 let op = if is_deleted {
@@ -4937,6 +5153,9 @@ impl TransactionEngineOperations for EngineOperations {
                         // takes its key from the entry that installed it.
                         ordering_key: 0,
                         writer_epoch: 0,
+                        // This node wrote the row: the entry is in this
+                        // node's own log, and nothing a peer sent is here.
+                        origin: RowOrigin::Local,
                     };
 
                     // Determine operation type
@@ -5936,6 +6155,256 @@ mod tests {
         assert_eq!(engine.applied_writer_key(7), 1);
         assert!(!engine.holds_writer_state(7));
         assert_eq!(engine.missing_writer_keys(7), vec![2]);
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A row the reader wrote, in the reader's own table.
+    ///
+    /// The row is written through the store, the way a local write writes
+    /// it: a version with no key, and the **local** origin.
+    fn reader_written_row(engine: &MVCCEngine, row_id: i64) -> Arc<VersionStore> {
+        let store = engine.get_version_store("users").unwrap();
+        store.add_version(
+            row_id,
+            RowVersion::new(
+                1,
+                Row::from_values(vec![Value::integer(row_id), Value::text("mine")]),
+            ),
+        );
+        store
+    }
+
+    /// An engine with one **append-only** table, `users`.
+    ///
+    /// The table's rows are only ever inserted, so the reader refuses a
+    /// replicated delete, truncate and drop against it.
+    fn engine_with_append_only_users() -> MVCCEngine {
+        let engine = MVCCEngine::in_memory();
+        engine.open_engine().unwrap();
+        let schema = SchemaBuilder::new("users")
+            .column("id", DataType::Integer, false, true)
+            .column("name", DataType::Text, true, false)
+            .append_only()
+            .build();
+        engine.create_table(schema).unwrap();
+        engine
+    }
+
+    /// A peer's delete of a row.
+    fn delete_entry(writer_epoch: u64, writer_lsn: u64, row_id: i64) -> WALEntry {
+        let mut entry = WALEntry::new(
+            1,
+            "users".to_string(),
+            row_id,
+            WALOperationType::Delete,
+            Vec::new(),
+        );
+        entry.writer_epoch = writer_epoch;
+        entry.writer_lsn = writer_lsn;
+        entry
+    }
+
+    /// A peer's truncate of a table.
+    fn truncate_entry(writer_epoch: u64, writer_lsn: u64) -> WALEntry {
+        let mut entry = WALEntry::new(
+            1,
+            "users".to_string(),
+            0,
+            WALOperationType::TruncateTable,
+            Vec::new(),
+        );
+        entry.writer_epoch = writer_epoch;
+        entry.writer_lsn = writer_lsn;
+        entry
+    }
+
+    /// A peer's drop of a table.
+    fn drop_entry(writer_epoch: u64, writer_lsn: u64) -> WALEntry {
+        let mut entry = WALEntry::new(
+            1,
+            "users".to_string(),
+            0,
+            WALOperationType::DropTable,
+            Vec::new(),
+        );
+        entry.writer_epoch = writer_epoch;
+        entry.writer_lsn = writer_lsn;
+        entry
+    }
+
+    #[test]
+    fn a_replicated_delete_may_not_remove_a_row_the_reader_wrote() {
+        // The reader wrote the row. A peer that sends a delete for it is
+        // asking the reader to destroy a fact of its own, and the reader
+        // refuses — and says so, rather than dropping the row quietly.
+        //
+        // See RFC-0978 §The requirements, R12.
+        let engine = engine_with_users();
+        let store = reader_written_row(&engine, 1);
+
+        let entry = delete_entry(7, 1, 1);
+        let err = engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect_err("the delete must be refused");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryDestructiveRefused { table, .. }) => {
+                assert_eq!(table, "users");
+            }
+            other => panic!("the refusal must name the destructive operation: {other:?}"),
+        }
+
+        assert!(
+            !store.is_deleted(1),
+            "the row the reader wrote must still be there"
+        );
+        assert_eq!(
+            store.row_origin(1),
+            Some(RowOrigin::Local),
+            "the row is still the reader's own"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_replicated_delete_removes_a_row_the_peer_wrote() {
+        // The other half of the rule: a row a **peer** wrote is the peer's to
+        // remove. The reader refuses only its own rows.
+        //
+        // The tombstone carries the peer's origin and the peer's key, so the
+        // row stays in the writer's order — and is not mistaken for a row
+        // the reader wrote.
+        //
+        // See RFC-0978 §The requirements, R3 and R12.
+        let engine = engine_with_users();
+
+        let insert = keyed_insert_entry(7, 1, 1);
+        engine
+            .apply_wal_entry_bytes(&insert.encode())
+            .expect("the insert must be applied");
+
+        let entry = delete_entry(7, 2, 1);
+        engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect("the delete must be applied");
+
+        let store = engine.get_version_store("users").unwrap();
+        assert!(store.is_deleted(1), "the peer's row is gone");
+        assert_eq!(
+            store.row_origin(1),
+            Some(RowOrigin::Replicated),
+            "the tombstone is the peer's, not the reader's"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_replicated_truncate_may_not_remove_a_row_the_reader_wrote() {
+        // A truncate names no row: it takes the table. The table holds a row
+        // the reader wrote, so the truncate is refused, and the row stays.
+        //
+        // See RFC-0978 §The requirements, R12.
+        let engine = engine_with_users();
+        let store = reader_written_row(&engine, 1);
+
+        let entry = truncate_entry(7, 1);
+        let err = engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect_err("the truncate must be refused");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryDestructiveRefused { table, .. }) => {
+                assert_eq!(table, "users");
+            }
+            other => panic!("the refusal must name the destructive operation: {other:?}"),
+        }
+
+        assert!(
+            !store.is_deleted(1),
+            "the row the reader wrote must still be there"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_replicated_drop_may_not_remove_a_row_the_reader_wrote() {
+        // A drop names no row either: it takes the table and its schema.
+        // The table holds a row the reader wrote, so the drop is refused, and
+        // the table stays.
+        //
+        // See RFC-0978 §The requirements, R12.
+        let engine = engine_with_users();
+        let store = reader_written_row(&engine, 1);
+
+        let entry = drop_entry(7, 1);
+        let err = engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect_err("the drop must be refused");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryDestructiveRefused { table, .. }) => {
+                assert_eq!(table, "users");
+            }
+            other => panic!("the refusal must name the destructive operation: {other:?}"),
+        }
+
+        assert!(
+            engine.get_version_store("users").is_ok(),
+            "the table must still be there"
+        );
+        assert!(
+            !store.is_deleted(1),
+            "the row the reader wrote must still be there"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn an_append_only_table_refuses_the_three_destructive_operations() {
+        // The kind is a property of the schema, so "a revocation is never
+        // cleared" is a property of the data and not of a write path: the
+        // reader refuses the three destructive operations against an
+        // append-only table, whatever the peer asks for and whatever the
+        // rows are.
+        //
+        // The rows here are the **peer's** own: the refusal is not about
+        // whose rows they are, but about the table.
+        //
+        // See RFC-0978 §The requirements, R12.
+        let engine = engine_with_append_only_users();
+
+        let insert = keyed_insert_entry(7, 1, 1);
+        engine
+            .apply_wal_entry_bytes(&insert.encode())
+            .expect("the insert must be applied");
+
+        for (what, entry) in [
+            ("delete", delete_entry(7, 2, 1)),
+            ("truncate", truncate_entry(7, 2)),
+            ("drop", drop_entry(7, 2)),
+        ] {
+            let err = engine
+                .apply_wal_entry_bytes(&entry.encode())
+                .expect_err("the operation must be refused");
+            match err {
+                ApplyWalEntryError::Apply(Error::WalEntryDestructiveRefused { table, .. }) => {
+                    assert_eq!(table, "users", "the refusal must name the table ({what})");
+                }
+                other => panic!("the refusal must name the destructive operation: {other:?}"),
+            }
+        }
+
+        let store = engine.get_version_store("users").unwrap();
+        assert!(
+            !store.is_deleted(1),
+            "the row must still be there: the table is append-only"
+        );
+        assert!(
+            engine.get_version_store("users").is_ok(),
+            "the table must still be there: the table is append-only"
+        );
 
         engine.close_engine().unwrap();
     }
