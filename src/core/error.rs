@@ -279,6 +279,32 @@ pub enum Error {
     #[error("replicated entry failed its integrity check: {0}")]
     WalEntryIntegrity(String),
 
+    /// The peer sent two different entries for the same writer and the same
+    /// ordering key.
+    ///
+    /// One writer has one entry at each position in its order. Two different
+    /// entries at one position are an **equivocation**: the peer said two
+    /// different things about one place in its own log, and only one of them
+    /// can be true.
+    ///
+    /// The reader refuses the second entry and keeps the first. It does not
+    /// resolve the conflict by arrival order, because a reader that let the
+    /// later entry win would hold a state that depends on the order the
+    /// network happened to deliver the two entries in.
+    ///
+    /// This is a **misbehaviour** and not a storage failure: it does not
+    /// resolve by retrying, and the peer is slashed.
+    ///
+    /// See RFC-0978 §The requirements, R9 and R20.
+    #[error(
+        "the peer equivocated: two different entries for table '{table}' at writer epoch {writer_epoch}, ordering key {writer_lsn}"
+    )]
+    WalEntryEquivocation {
+        table: String,
+        writer_epoch: u64,
+        writer_lsn: u64,
+    },
+
     /// The row's authority did not verify: the signature over the signed
     /// bytes does not verify, or the content address does not match those
     /// bytes.

@@ -778,6 +778,46 @@ pub struct DecodedRow {
     pub column_names: Option<Vec<String>>,
 }
 
+/// The canonical form of a row payload.
+///
+/// The payload carries four things that are **not** the writer's statement
+/// about the state:
+///
+/// - the version's **create time**, which is a clock reading;
+/// - the version's **writer epoch** and **ordering key**, which this node
+///   fills in when it installs the row;
+/// - the version's **origin**, which says whether this node or a peer wrote
+///   it.
+///
+/// Two payloads that differ only in those say the same thing about the
+/// same write, and the canonical form drops them so that the two compare
+/// equal. That is what makes a replay a replay: the entry that arrives a
+/// second time is the same statement, even though the bytes around it are
+/// not the same bytes.
+///
+/// A payload that does not decode is returned unchanged: the reader cannot
+/// say what it says, and an opaque payload is compared as it is.
+///
+/// See RFC-0978 §The requirements, R5 and R20.
+pub fn canonical_row_payload(data: &[u8]) -> Vec<u8> {
+    let Ok(decoded) = deserialize_row_payload(data) else {
+        return data.to_vec();
+    };
+    let Some(names) = decoded.column_names.clone() else {
+        // A payload written before the names existed. The replicated apply
+        // refuses it, and the recovery path maps it positionally; either
+        // way there is no name order to canonicalize, so it is compared as
+        // it is.
+        return data.to_vec();
+    };
+    let mut version = decoded.version;
+    version.create_time = 0;
+    version.writer_epoch = 0;
+    version.ordering_key = 0;
+    version.origin = RowOrigin::Local;
+    serialize_row_version_with_names(&version, &names).unwrap_or_else(|_| data.to_vec())
+}
+
 /// Serialize a RowVersion to binary format, with the column names the entry
 /// carries (v5).
 ///

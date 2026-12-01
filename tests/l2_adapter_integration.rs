@@ -88,6 +88,24 @@ fn make_adapter(engine: MVCCEngine) -> (StoolapAdapter, MissionId, NodeId) {
         .expect("the adapter must hold the integrity key");
     (adapter, mission, node)
 }
+/// Helper: create a wrapped adapter for an engine the caller still holds.
+///
+/// The caller keeps a handle so that the test can look at the state the
+/// reader holds after an apply.
+///
+/// See RFC-0978 §The requirements, R20.
+fn make_adapter_shared(engine: Arc<MVCCEngine>) -> (StoolapAdapter, MissionId, NodeId) {
+    let mut mission = [0u8; 32];
+    mission[0] = 0xAB;
+    let mut node = [0u8; 32];
+    node[0] = 0xCD;
+    let adapter = StoolapAdapter::new(engine, mission, node);
+    adapter
+        .set_integrity_key(TEST_KEY)
+        .expect("the adapter must hold the integrity key");
+    (adapter, mission, node)
+}
+
 /// Helper: commit N rows to a table via the Executor.
 fn commit_rows(executor: &Executor, table: &str, n: u32) {
     executor
@@ -457,4 +475,116 @@ fn l2_t11_three_instance_writer_two_readers() {
             .expect("reader2 apply_wal_entry");
     }
     // Both readers should have accepted all entries.
+}
+
+// ── L2-T12: an equivocation is refused, and refused as an equivocation ──
+
+/// A replicated entry for the `users` table, at a chosen writer position.
+///
+/// The entry carries the column names, because a replicated apply maps the
+/// values by name.
+///
+/// See RFC-0978 §The requirements, R2 and R20.
+fn replicated_insert(row_id: i64, name: &str, writer_epoch: u64, writer_lsn: u64) -> Vec<u8> {
+    use stoolap::core::{Row, Value};
+    use stoolap::storage::mvcc::persistence::serialize_row_version_with_names;
+    use stoolap::storage::mvcc::version_store::RowVersion;
+    use stoolap::storage::mvcc::wal_manager::{WALEntry, WALOperationType};
+
+    let version = RowVersion::new(
+        1,
+        Row::from_values(vec![Value::integer(row_id), Value::text(name)]),
+    );
+    let names = vec!["id".to_string(), "name".to_string()];
+    let data =
+        serialize_row_version_with_names(&version, &names).expect("serialize the row version");
+    let mut entry = WALEntry::new(
+        1,
+        "users".to_string(),
+        row_id,
+        WALOperationType::Insert,
+        data,
+    );
+    entry.writer_epoch = writer_epoch;
+    entry.writer_lsn = writer_lsn;
+    entry.encode()
+}
+
+#[test]
+fn l2_t12_an_equivocation_is_refused_with_its_own_cause() {
+    // One writer has one entry at each position in its order. Two different
+    // entries at one position are an equivocation: the peer said two
+    // different things about one place in its own log, and only one of them
+    // can be true.
+    //
+    // The reader refuses the second entry, keeps the first, and reports the
+    // equivocation **as an equivocation** — the cause is the peer's
+    // misbehaviour and not a storage failure, and it does not resolve by
+    // retrying.
+    //
+    // See RFC-0978 §The requirements, R9 and R20.
+    let (engine, _tmp, _) = make_persistent_engine("equivocating_writer");
+    let engine = Arc::new(engine);
+    let executor = Executor::new(Arc::clone(&engine));
+    executor
+        .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, val TEXT)")
+        .expect("CREATE TABLE");
+    drop(executor);
+
+    let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+
+    // The first entry at the writer's position 5.
+    adapter
+        .apply_wal_entry(&seal(&replicated_insert(1, "one", 7, 5)))
+        .expect("the first entry must be applied");
+
+    // A **different** entry at the same position: the peer equivocated.
+    let err = adapter
+        .apply_wal_entry(&seal(&replicated_insert(2, "two", 7, 5)))
+        .expect_err("two entries at one writer position must be refused");
+    match err {
+        SyncError::Equivocation {
+            writer_epoch,
+            writer_lsn,
+        } => {
+            assert_eq!(writer_epoch, 7);
+            assert_eq!(writer_lsn, 5);
+        }
+        other => panic!("expected an equivocation, got {other:?}"),
+    }
+
+    // The first entry is the one that is kept: the reader does not resolve
+    // the conflict by arrival order.
+    let store = engine.get_version_store("users").expect("the users table");
+    assert_eq!(
+        store.row_count(),
+        1,
+        "the reader must hold the first entry, not the second"
+    );
+}
+
+#[test]
+fn l2_t12_the_same_entry_twice_is_a_replay_not_an_equivocation() {
+    // The same write, applied twice: the reader already holds it, so the
+    // second arrival changes nothing. A replay is a no-op and not a
+    // misbehaviour.
+    //
+    // See RFC-0978 §The requirements, R5 and R20.
+    let (engine, _tmp, _) = make_persistent_engine("replaying_writer");
+    let engine = Arc::new(engine);
+    let executor = Executor::new(Arc::clone(&engine));
+    executor
+        .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, val TEXT)")
+        .expect("CREATE TABLE");
+    drop(executor);
+
+    let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+
+    let entry = seal(&replicated_insert(1, "one", 7, 5));
+    adapter
+        .apply_wal_entry(&entry)
+        .expect("the first entry must be applied");
+    adapter
+        .apply_wal_entry(&entry)
+        .expect("a replay must not be an error");
 }

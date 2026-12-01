@@ -31,10 +31,22 @@
 //! The base is the reader's honest statement of where its run begins; a gap is
 //! a hole *inside* the run, never a hole the reader was never meant to have.
 //!
-//! See RFC-0978 §The requirements, R3, R10, R14 and R19.
+//! See RFC-0978 §The requirements, R3, R10, R14, R19 and R20.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// How many applied entry digests the reader keeps per writer epoch.
+///
+/// The window is bounded on purpose. The reader remembers the entries it
+/// applied **recently**, and a divergent entry that arrives long after the
+/// window has moved on is not a divergence the reader can still see: it is
+/// reported by the ordering rule instead. An unbounded window would grow the
+/// reader's memory with every entry it ever applied, which is a cost no
+/// database pays for a check it makes on the entries that are still arriving.
+///
+/// See RFC-0978 §The requirements, R20.
+pub const APPLIED_ENTRY_DIGEST_WINDOW: usize = 64;
 
 /// What the arrival of a writer key means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +77,18 @@ pub struct AppliedKeys {
     /// epoch. A non-empty set means the reader does **not** hold the writer's
     /// state at its watermark.
     missing: BTreeMap<u64, BTreeSet<u64>>,
+    /// The digest of the entry applied at each writer key, per writer epoch.
+    ///
+    /// One writer has one entry at each position in its order. Two entries at
+    /// one position are an **equivocation**: the writer said two different
+    /// things about one place in its own log, and only one of them can be
+    /// true. The digest is what tells the two apart — the same entry sent
+    /// twice has the same digest, and two different entries do not.
+    ///
+    /// The window is bounded: see [`APPLIED_ENTRY_DIGEST_WINDOW`].
+    ///
+    /// See RFC-0978 §The requirements, R20.
+    entries: BTreeMap<u64, BTreeMap<u64, [u8; 32]>>,
 }
 
 impl AppliedKeys {
@@ -191,6 +215,47 @@ impl AppliedKeys {
             .get(&epoch)
             .map(|m| m.is_empty())
             .unwrap_or(true)
+    }
+
+    /// Whether the reader already applied a **different** entry at this writer
+    /// position.
+    ///
+    /// The same entry sent twice has the same digest, and that is a replay —
+    /// a no-op, not a misbehaviour. A **different** digest at the same
+    /// position is an equivocation: the writer said two different things
+    /// about one place in its own log.
+    ///
+    /// The reader refuses the second entry and keeps the first. It does not
+    /// resolve the conflict by arrival order: a reader that let the later
+    /// entry win would hold a state that depends on the order the network
+    /// happened to deliver the two entries in, and two readers that received
+    /// them in opposite orders would hold different states of the same
+    /// writer.
+    ///
+    /// See RFC-0978 §The requirements, R20.
+    pub fn equivocated(&self, epoch: u64, lsn: u64, digest: &[u8; 32]) -> bool {
+        self.entries
+            .get(&epoch)
+            .and_then(|at| at.get(&lsn))
+            .is_some_and(|recorded| recorded != digest)
+    }
+
+    /// Record the entry applied at this writer position.
+    ///
+    /// The window is trimmed to the most recent keys, so the memory the
+    /// reader spends on this is bounded no matter how many entries it
+    /// applies.
+    ///
+    /// See RFC-0978 §The requirements, R20.
+    pub fn record_entry(&mut self, epoch: u64, lsn: u64, digest: [u8; 32]) {
+        let at = self.entries.entry(epoch).or_default();
+        at.insert(lsn, digest);
+        while at.len() > APPLIED_ENTRY_DIGEST_WINDOW {
+            let Some(oldest) = at.keys().next().copied() else {
+                break;
+            };
+            at.remove(&oldest);
+        }
     }
 
     /// The reader's statement of what it holds of one writer.
@@ -346,5 +411,46 @@ mod tests {
         assert_eq!(keys.observe(1, 3), KeyOutcome::Applied);
         assert_eq!(keys.watermark(1), 1);
         assert_eq!(keys.missing(1), vec![2, 4]);
+    }
+
+    #[test]
+    fn the_same_entry_at_the_same_position_is_a_replay_not_an_equivocation() {
+        let mut keys = AppliedKeys::default();
+        let digest = [7u8; 32];
+        keys.record_entry(1, 5, digest);
+        // The same entry, sent twice: the same digest, so nothing is wrong.
+        assert!(!keys.equivocated(1, 5, &digest));
+    }
+
+    #[test]
+    fn a_different_entry_at_the_same_position_is_an_equivocation() {
+        let mut keys = AppliedKeys::default();
+        keys.record_entry(1, 5, [7u8; 32]);
+        // A different entry at the same writer position: the writer said two
+        // different things about one place in its own log.
+        assert!(keys.equivocated(1, 5, &[9u8; 32]));
+    }
+
+    #[test]
+    fn an_equivocation_is_scoped_to_its_own_writer_and_position() {
+        let mut keys = AppliedKeys::default();
+        keys.record_entry(1, 5, [7u8; 32]);
+        // Another writer's position: a different number space.
+        assert!(!keys.equivocated(2, 5, &[9u8; 32]));
+        // Another position of the same writer.
+        assert!(!keys.equivocated(1, 6, &[9u8; 32]));
+    }
+
+    #[test]
+    fn the_digest_window_is_bounded_and_keeps_the_newest() {
+        let mut keys = AppliedKeys::default();
+        for lsn in 1..=(APPLIED_ENTRY_DIGEST_WINDOW as u64 + 10) {
+            keys.record_entry(1, lsn, [lsn as u8; 32]);
+        }
+        // The window moved on: the oldest positions are forgotten.
+        assert!(!keys.equivocated(1, 1, &[9u8; 32]));
+        // The newest ones are still remembered.
+        let newest = APPLIED_ENTRY_DIGEST_WINDOW as u64 + 10;
+        assert!(keys.equivocated(1, newest, &[9u8; 32]));
     }
 }

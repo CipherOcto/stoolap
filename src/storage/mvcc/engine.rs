@@ -1444,12 +1444,26 @@ impl MVCCEngine {
                                 detail: format!(
                                     "the entry's key ({epoch}/{key}) and the installed \
                                      version's key ({installed_epoch}/{installed_key}) are \
-                                     not orderable, or name different content",
+                                     not orderable",
                                     epoch = entry.writer_epoch,
                                     key = entry.writer_lsn,
                                     installed_epoch = installed_epoch,
                                     installed_key = installed_key
                                 ),
+                            });
+                        }
+                        InstallOutcome::Equivocation { installed_key } => {
+                            // Same writer, same key, different content: the
+                            // writer said two different things about one place
+                            // in its own log. The reader refuses the second
+                            // entry and keeps the first — it does not resolve
+                            // the conflict by arrival order.
+                            //
+                            // See RFC-0978 §The requirements, R20.
+                            return Err(Error::WalEntryEquivocation {
+                                table: table_name,
+                                writer_epoch: entry.writer_epoch,
+                                writer_lsn: installed_key,
                             });
                         }
                     }
@@ -1638,10 +1652,24 @@ impl MVCCEngine {
                                         detail: format!(
                                             "the delete's key ({epoch}/{key}) and the installed \
                                              version's key ({installed_epoch}/{installed_key}) \
-                                             are not orderable, or name different content",
+                                             are not orderable",
                                             epoch = entry.writer_epoch,
                                             key = entry.writer_lsn
                                         ),
+                                    });
+                                }
+                                InstallOutcome::Equivocation { installed_key } => {
+                                    // Same writer, same key, different content:
+                                    // the writer said two different things
+                                    // about one place in its own log. The
+                                    // reader refuses the second entry and
+                                    // keeps the first.
+                                    //
+                                    // See RFC-0978 §The requirements, R20.
+                                    return Err(Error::WalEntryEquivocation {
+                                        table: table_name,
+                                        writer_epoch: entry.writer_epoch,
+                                        writer_lsn: installed_key,
                                     });
                                 }
                             }
@@ -1882,6 +1910,74 @@ impl MVCCEngine {
                 "the writer's order has a hole here; the reader's watermark does not advance over it"
             );
         }
+    }
+
+    /// Refuse an entry that contradicts one the reader already applied.
+    ///
+    /// One writer has one entry at each position in its order. Two different
+    /// entries at one position are an **equivocation**: the writer said two
+    /// different things about one place in its own log, and only one of them
+    /// can be true.
+    ///
+    /// The reader refuses the second entry and keeps the first. It does not
+    /// resolve the conflict by arrival order: a reader that let the later
+    /// entry win would hold a state that depends on the order the network
+    /// happened to deliver the two entries in, and two readers that received
+    /// them in opposite orders would hold different states of the same
+    /// writer.
+    ///
+    /// The check comes **before** the apply, and not after it: an entry that
+    /// is an equivocation must never reach the state at all.
+    ///
+    /// An entry with no writer key has no position, and two entries with no
+    /// position are not two entries at one position.
+    ///
+    /// See RFC-0978 §The requirements, R20.
+    fn refuse_equivocation(
+        &self,
+        entry: &crate::storage::mvcc::wal_manager::WALEntry,
+        digest: &[u8; 32],
+    ) -> Result<()> {
+        if entry.writer_lsn == 0 {
+            return Ok(());
+        }
+        let equivocated = {
+            let keys = self.applied_keys.lock().unwrap();
+            keys.equivocated(entry.writer_epoch, entry.writer_lsn, digest)
+        };
+        if equivocated {
+            tracing::error!(
+                writer_epoch = entry.writer_epoch,
+                writer_lsn = entry.writer_lsn,
+                table = %entry.table_name,
+                "the peer sent two different entries for one writer position; the second is refused"
+            );
+            return Err(Error::WalEntryEquivocation {
+                table: entry.table_name.clone(),
+                writer_epoch: entry.writer_epoch,
+                writer_lsn: entry.writer_lsn,
+            });
+        }
+        Ok(())
+    }
+
+    /// Record the entry the reader has just applied, so a second and
+    /// different entry at the same writer position can be recognised.
+    ///
+    /// The record is made **after** the apply succeeded: an entry that was
+    /// refused is not one the reader holds, so there is nothing to contradict.
+    ///
+    /// See RFC-0978 §The requirements, R20.
+    fn record_applied_entry(
+        &self,
+        entry: &crate::storage::mvcc::wal_manager::WALEntry,
+        digest: [u8; 32],
+    ) {
+        if entry.writer_lsn == 0 {
+            return;
+        }
+        let mut keys = self.applied_keys.lock().unwrap();
+        keys.record_entry(entry.writer_epoch, entry.writer_lsn, digest);
     }
 
     /// Deserialize a schema from binary format (WAL format)
@@ -4584,8 +4680,24 @@ impl MVCCEngine {
             &entry[WAL_HEADER_SIZE as usize..],
         )
         .map_err(|e| ApplyWalEntryError::Decode(format!("WALEntry::decode failed: {e}")))?;
+
+        // The entry's **identity** is its canonical digest. Two different
+        // entries for the same writer and the same ordering key are an
+        // equivocation, and the reader refuses the second one before it can
+        // touch the state.
+        //
+        // See RFC-0978 §The requirements, R20.
+        let digest = crate::storage::mvcc::wal_manager::entry_content_identity(&wal_entry);
+        self.refuse_equivocation(&wal_entry, &digest)
+            .map_err(ApplyWalEntryError::Apply)?;
+
         self.apply_wal_entry_mode(wal_entry.clone(), ApplyMode::Replicated)
             .map_err(ApplyWalEntryError::Apply)?;
+
+        // The entry is applied, so the reader now holds it: a later entry at
+        // the same writer position that differs from this one is an
+        // equivocation.
+        self.record_applied_entry(&wal_entry, digest);
 
         // The watermark advances only when the apply is the whole of the
         // durability story. With a log enabled, this path does not write the
@@ -4653,12 +4765,31 @@ impl MVCCEngine {
         )
         .map_err(|e| ApplyWalEntryError::Decode(format!("WALEntry::decode failed: {e}")))?;
 
+        // The entry's **identity** is its canonical digest, taken before the
+        // entry is marked remote below: the digest answers "is this the same
+        // entry the peer sent?", and the remote mark is this node's own
+        // annotation.
+        //
+        // Two different entries for the same writer and the same ordering key
+        // are an equivocation, and the reader refuses the second one before
+        // it can touch the state.
+        //
+        // See RFC-0978 §The requirements, R20.
+        let digest = crate::storage::mvcc::wal_manager::entry_content_identity(&wal_entry);
+        self.refuse_equivocation(&wal_entry, &digest)
+            .map_err(ApplyWalEntryError::Apply)?;
+
         // Step 1: Apply to in-memory MVCC state (same as apply_wal_entry_bytes)
         //
         // The replicated apply aborts on a failure. A peer that is told an
         // apply succeeded when it did not will never ask for that entry again.
         self.apply_wal_entry_mode(wal_entry.clone(), ApplyMode::Replicated)
             .map_err(ApplyWalEntryError::Apply)?;
+
+        // The entry is applied, so the reader now holds it: a later entry at
+        // the same writer position that differs from this one is an
+        // equivocation.
+        self.record_applied_entry(&wal_entry, digest);
 
         // Step 2: Re-enter into local WAL (chain relay support)
         // Only if persistence is enabled. This makes the entry visible to
@@ -7405,23 +7536,28 @@ mod tests {
 
     #[test]
     fn an_entry_at_or_below_the_watermark_whose_row_is_missing_is_refused() {
-        // The reader applies the writer's entries 1 and 2, so its watermark is
-        // 2 and it claims to hold the writer's state there. An older entry
+        // The reader applies the writer's entries 3 and 4, so its watermark is
+        // 4 and it claims to hold the writer's state there. An older entry
         // for a row the reader does not have arrives afterwards: it is at or
         // below the watermark, and the reader does not hold its content — so
         // the state the watermark claims was never there, and the entry is
         // refused rather than quietly installed.
         //
+        // The key is **below the reader's run**, which opens at 3: the reader
+        // never applied key 1, so there is nothing at that position to
+        // contradict and the entry is an ordering regression rather than an
+        // equivocation.
+        //
         // See RFC-0978 §The requirements, R4.
         let engine = engine_with_users();
 
-        for lsn in 1..=2 {
+        for lsn in 3..=4 {
             let entry = keyed_insert_entry(7, lsn, lsn as i64);
             engine
                 .apply_wal_entry_bytes(&entry.encode())
                 .expect("the entry must be applied");
         }
-        assert_eq!(engine.applied_writer_key(7), 2);
+        assert_eq!(engine.applied_writer_key(7), 4);
 
         // An older key, for a row the reader does not hold.
         let late = keyed_insert_entry(7, 1, 99);
@@ -7430,7 +7566,7 @@ mod tests {
             .expect_err("an entry below the watermark must be refused");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryLsnRegression { expected, actual }) => {
-                assert_eq!(expected, 2);
+                assert_eq!(expected, 4);
                 assert_eq!(actual, 1);
             }
             other => panic!("expected a regression, got {other:?}"),
@@ -7481,30 +7617,36 @@ mod tests {
         // something the reader has already passed.
         //
         // The delete's key is not the row's own key, so the ordering checks
-        // alone would let it through — the row was written at key 1, and this
-        // delete carries key 3.
+        // alone would let it through — the row was written at key 3, and this
+        // delete carries key 1.
+        //
+        // The key is **below the reader's run**, which opens at 3: the reader
+        // never applied key 1, so there is nothing at that position to
+        // contradict and the delete is an ordering regression rather than an
+        // equivocation.
         //
         // See RFC-0978 §The requirements, R4.
         let engine = engine_with_users();
 
-        for lsn in 1..=5 {
-            let entry = keyed_insert_entry(7, lsn, lsn as i64);
+        for lsn in 3..=7 {
+            let row_id = if lsn == 3 { 1 } else { lsn as i64 };
+            let entry = keyed_insert_entry(7, lsn, row_id);
             engine
                 .apply_wal_entry_bytes(&entry.encode())
                 .expect("the entry must be applied");
         }
-        assert_eq!(engine.applied_writer_key(7), 5);
+        assert_eq!(engine.applied_writer_key(7), 7);
 
         let mut delete = WALEntry::new(1, "users".to_string(), 1, WALOperationType::Delete, vec![]);
         delete.writer_epoch = 7;
-        delete.writer_lsn = 3;
+        delete.writer_lsn = 1;
         let err = engine
             .apply_wal_entry_bytes(&delete.encode())
             .expect_err("a delete below the watermark must be refused");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryLsnRegression { expected, actual }) => {
-                assert_eq!(expected, 5);
-                assert_eq!(actual, 3);
+                assert_eq!(expected, 7);
+                assert_eq!(actual, 1);
             }
             other => panic!("expected a regression, got {other:?}"),
         }
@@ -7684,9 +7826,9 @@ mod tests {
     }
 
     #[test]
-    fn two_contents_at_one_key_are_a_conflict() {
+    fn two_contents_at_one_key_are_an_equivocation() {
         // The same key, different content: the writer equivocated. The
-        // reader reports it rather than picking one.
+        // reader reports it rather than picking one, and it keeps the first.
         //
         // See RFC-0978 §The requirements, R4, R5 and R20.
         let engine = engine_with_users();
@@ -7701,11 +7843,103 @@ mod tests {
             .apply_wal_entry_bytes(&second.encode())
             .expect_err("two contents at one key must be reported");
         match err {
-            ApplyWalEntryError::Apply(Error::WalEntryKeyConflict { table, .. }) => {
-                assert_eq!(table, "users")
+            ApplyWalEntryError::Apply(Error::WalEntryEquivocation {
+                table,
+                writer_epoch,
+                writer_lsn,
+            }) => {
+                assert_eq!(table, "users");
+                assert_eq!(writer_epoch, 7);
+                assert_eq!(writer_lsn, 5);
             }
-            other => panic!("expected a key conflict, got {other:?}"),
+            other => panic!("expected an equivocation, got {other:?}"),
         }
+
+        // The reader keeps the **first** entry's content: it does not
+        // resolve the conflict by arrival order.
+        let store = engine.get_version_store("users").unwrap();
+        let expected = RowVersion::new(
+            1,
+            Row::from_values(vec![Value::integer(1), Value::text("one")]),
+        );
+        assert!(
+            store.holds_content(1, &expected),
+            "the first entry's content must be the one that is kept"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn an_equivocation_on_another_row_is_still_an_equivocation() {
+        // The second entry names a **different row** at the same writer
+        // position. The row-level rule cannot see it — the two entries touch
+        // two different rows — but the entries themselves are two different
+        // statements about one place in the writer's log, and the reader
+        // refuses the second.
+        //
+        // This is the limb the row-level rule alone would miss.
+        //
+        // See RFC-0978 §The requirements, R20.
+        let engine = engine_with_users();
+
+        let first = keyed_insert(7, 5, 1, "one");
+        engine
+            .apply_wal_entry_bytes(&first.encode())
+            .expect("the first entry must be applied");
+
+        // The same writer position, and a different row.
+        let second = keyed_insert(7, 5, 2, "two");
+        let err = engine
+            .apply_wal_entry_bytes(&second.encode())
+            .expect_err("two entries at one writer position must be reported");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryEquivocation {
+                writer_epoch,
+                writer_lsn,
+                ..
+            }) => {
+                assert_eq!(writer_epoch, 7);
+                assert_eq!(writer_lsn, 5);
+            }
+            other => panic!("expected an equivocation, got {other:?}"),
+        }
+
+        // The second row was never installed: the reader holds only the
+        // first entry.
+        let store = engine.get_version_store("users").unwrap();
+        assert_eq!(store.row_count(), 1, "the second entry must not be held");
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn a_relayed_copy_of_an_entry_is_not_an_equivocation() {
+        // The same entry, carried by a node that re-entered it into its own
+        // log: the local numbering and the remote flag are that node's own
+        // annotations, and the entry still says the same thing about the
+        // same write.
+        //
+        // A reader that called this an equivocation would slash an honest
+        // peer for the crime of relaying.
+        //
+        // See RFC-0978 §The requirements, R20.
+        let engine = engine_with_users();
+
+        let first = keyed_insert(7, 5, 1, "one");
+        engine
+            .apply_wal_entry_bytes(&first.encode())
+            .expect("the first entry must be applied");
+
+        // The same entry, re-entered by a relay: a local LSN of its own and
+        // the remote flag set.
+        let mut relayed = keyed_insert(7, 5, 1, "one");
+        relayed.lsn = 99;
+        relayed.previous_lsn = 42;
+        relayed.flags.set(WalFlags::REMOTE);
+        engine
+            .apply_wal_entry_bytes(&relayed.encode())
+            .expect("a relayed copy must not be an equivocation");
 
         engine.close_engine().unwrap();
     }

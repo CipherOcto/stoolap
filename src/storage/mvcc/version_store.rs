@@ -382,6 +382,30 @@ pub enum InstallOutcome {
         /// The writer epoch of the version that is installed.
         installed_epoch: u64,
     },
+    /// The same writer, the same ordering key, and a different content: the
+    /// writer **equivocated**.
+    ///
+    /// One writer has one entry at each position in its order. Two different
+    /// contents at one position are not a reordering and not a corruption:
+    /// the writer said two different things about one place in its own log,
+    /// and only one of them can be true.
+    ///
+    /// The reader **refuses** the second entry and keeps the first. It does
+    /// not resolve the conflict by arrival order: a reader that let the later
+    /// entry win would hold a state that depends on the order the network
+    /// happened to deliver the two entries in, and two readers that received
+    /// them in opposite orders would hold different states of the same
+    /// writer.
+    ///
+    /// This is not the same as [`InstallOutcome::Conflict`]: a conflict is
+    /// two writers whose keys are not comparable, and an equivocation is one
+    /// writer contradicting itself.
+    ///
+    /// See RFC-0978 §The requirements, R20.
+    Equivocation {
+        /// The ordering key of the version that is installed.
+        installed_key: u64,
+    },
 }
 
 impl fmt::Debug for RowVersion {
@@ -5127,10 +5151,12 @@ impl VersionStore {
             return Some(if same_content {
                 InstallOutcome::Replay
             } else {
-                InstallOutcome::Conflict {
-                    installed_key,
-                    installed_epoch: installed.writer_epoch,
-                }
+                // Same writer, same key, different content: the writer
+                // equivocated. It is not a conflict between two writers, and
+                // it is not resolved by arrival order.
+                //
+                // See RFC-0978 §The requirements, R20.
+                InstallOutcome::Equivocation { installed_key }
             });
         }
         None

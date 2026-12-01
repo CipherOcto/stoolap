@@ -306,6 +306,30 @@ fn map_apply_cause(cause: crate::core::Error) -> SyncError {
             reason: format!("the entry for table '{table}' did not decode: {detail}"),
         },
         Error::WalEntryIntegrity(reason) => SyncError::WalAppendFail { reason },
+        // The peer said two different things about one place in its own log.
+        // The cause is the peer's misbehaviour and not a storage failure:
+        // it does not resolve by retrying, and a retry of an equivocation
+        // equivocates again. So it gets its own cause rather than the
+        // catch-all "the engine rejected the entry".
+        //
+        // See RFC-0978 §The requirements, R20.
+        Error::WalEntryEquivocation {
+            table,
+            writer_epoch,
+            writer_lsn,
+        } => {
+            tracing::error!(
+                table = %table,
+                writer_epoch = writer_epoch,
+                writer_lsn = writer_lsn,
+                "the peer equivocated: two different entries for one writer position; the \
+                 second was refused and the first was kept"
+            );
+            SyncError::Equivocation {
+                writer_epoch,
+                writer_lsn,
+            }
+        }
         // The engine refused the entry: the key conflicts, the name is not
         // an identifier, the operation is destructive, or the row is the
         // reader's own.

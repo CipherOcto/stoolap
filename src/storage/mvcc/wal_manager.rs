@@ -136,6 +136,41 @@ pub fn mac_entry(key: &[u8; 32], entry: &[u8]) -> [u8; 32] {
     *blake3::keyed_hash(key, entry).as_bytes()
 }
 
+/// The content identity of an entry: what the entry says about the state.
+///
+/// Two entries at the same writer position are the same statement when their
+/// identities are equal, and an **equivocation** when they are not: one
+/// writer has one entry at each position in its order, and two different
+/// statements at one position cannot both be true.
+///
+/// The identity is over the entry's **content** — the operation, the table
+/// and the payload — and not over the entry's bytes. The bytes carry this
+/// node's numbering, this node's knowledge of where the entry came from, and
+/// the writer's clock reading, and two copies of the same entry that
+/// travelled by different routes are the same entry. Comparing the bytes
+/// would call a faithful relay an equivocation, and would call a replay an
+/// equivocation too.
+///
+/// The payload is compared in its canonical form, so the parts of a row
+/// version that are not the writer's statement about the state — the clock
+/// reading, this node's ordering key, this node's provenance — do not make
+/// two statements look different when they are the same.
+///
+/// This identity says *which* entry this is; it does not say whether the
+/// entry may be trusted. That is the keyed MAC's job.
+///
+/// See RFC-0978 §The requirements, R5 and R20.
+pub fn entry_content_identity(entry: &WALEntry) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&[entry.operation as u8]);
+    hasher.update(&(entry.table_name.len() as u32).to_le_bytes());
+    hasher.update(entry.table_name.as_bytes());
+    hasher.update(&crate::storage::mvcc::persistence::canonical_row_payload(
+        &entry.data,
+    ));
+    *hasher.finalize().as_bytes()
+}
+
 /// Split an entry's bytes into the entry and its integrity check.
 ///
 /// The check is the **last** `WAL_MAC_LEN` bytes of what the serving side
