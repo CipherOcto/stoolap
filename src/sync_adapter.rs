@@ -989,9 +989,21 @@ mod tests {
             2,
             "the watermark must sit at the failure boundary"
         );
-        assert!(
-            engine.missing_writer_keys(7).contains(&3),
-            "the entry that failed is still to be asked for"
+
+        // The entry that failed was not applied, so the reader can still take
+        // it: the peer sends one the reader can hold, and the watermark moves
+        // on past the boundary.
+        //
+        // The reader's *missing* keys are a different thing and are not
+        // asserted here: they are the holes **below** the cut, and the
+        // failed entry sits above the cut, not in a hole.
+        adapter
+            .apply_wal_entries(&[keyed_insert(7, 3, 3)])
+            .expect("the failed entry must be applyable once the reader can hold it");
+        assert_eq!(
+            engine.applied_writer_key(7),
+            3,
+            "the watermark moves past the boundary once the entry is applied"
         );
     }
 
