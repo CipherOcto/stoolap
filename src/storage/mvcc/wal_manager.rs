@@ -106,6 +106,91 @@ pub const WAL_FORMAT_VERSION: u8 = 3;
 /// | Writer LSN | 8 | the writer's LSN, 0 when the entry carries no key |
 pub const WAL_HEADER_SIZE: u16 = 48;
 
+/// The length of the integrity check that travels with a **served** entry.
+///
+/// The check is a keyed BLAKE3 hash over the entry's header and its payload,
+/// and it is **not** stored in the log: the serving side computes it for each
+/// entry it serves, and the reading side verifies it before the entry is
+/// applied. A CRC cannot do this job — a CRC is a corruption detector, and a
+/// peer that wants to change an entry's flags or its ordering key can compute
+/// a valid CRC over the changed bytes as easily as over the original ones.
+///
+/// The check covers the **header**, and that is the point: the header holds
+/// the flags that select the parse and the LSN that orders the entry. A
+/// check over the payload alone leaves them free to be changed without
+/// detection.
+///
+/// See RFC-0978 §The requirements, R15.
+pub const WAL_MAC_LEN: usize = 32;
+
+/// Compute the integrity check of an entry's bytes under a key.
+///
+/// The key is the transport's session key — this tree's mission
+/// `transport_key`. The check covers every byte of the entry it is given, so
+/// it covers the header, the payload and the entry's own CRC.
+///
+/// The check is BLAKE3's keyed mode: a MAC over the entry's bytes under a key
+/// nobody else holds. The comparison is constant-time on the reading side,
+/// so a peer cannot learn the expected check by timing its attempts.
+pub fn mac_entry(key: &[u8; 32], entry: &[u8]) -> [u8; 32] {
+    *blake3::keyed_hash(key, entry).as_bytes()
+}
+
+/// Split an entry's bytes into the entry and its integrity check.
+///
+/// The check is the **last** `WAL_MAC_LEN` bytes of what the serving side
+/// sent. The presence of the check is decided by the length alone and not by
+/// a flag: a flag lives in the header, and a header bit that says "there is no
+/// check here" is a bit an attacker flips to skip the check entirely.
+pub fn split_entry_mac(entry: &[u8]) -> Result<(&[u8], [u8; 32])> {
+    if entry.len() < WAL_HEADER_SIZE as usize + 4 + WAL_MAC_LEN {
+        return Err(Error::internal(format!(
+            "the entry carries no integrity check: {} bytes (need at least {})",
+            entry.len(),
+            WAL_HEADER_SIZE as usize + 4 + WAL_MAC_LEN
+        )));
+    }
+    let split = entry.len() - WAL_MAC_LEN;
+    let (body, mac) = entry.split_at(split);
+    let mut check = [0u8; WAL_MAC_LEN];
+    check.copy_from_slice(mac);
+    Ok((body, check))
+}
+
+/// Verify an entry's integrity check, and return the entry's own bytes.
+///
+/// The check is verified in constant time, and the entry's bytes are returned
+/// **without** the check: what the engine applies is the entry the log
+/// holds, and the check is a frame the transport put around it.
+///
+/// A reader that cannot verify must refuse rather than accept: an entry that
+/// arrives without a check, or with a check that does not verify, is not
+/// applied.
+///
+/// See RFC-0978 §The requirements, R15.
+pub fn verify_entry_mac(key: &[u8; 32], entry: &[u8]) -> Result<Vec<u8>> {
+    let (body, check) = split_entry_mac(entry)?;
+    let expected = mac_entry(key, body);
+    if !constant_time_eq(&expected, &check) {
+        return Err(Error::WalEntryIntegrity(
+            "the entry's integrity check did not verify".to_string(),
+        ));
+    }
+    Ok(body.to_vec())
+}
+
+/// Compare two byte strings without leaking where they differ.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Checkpoint format version (v2 = section-based format)
 const CHECKPOINT_FORMAT_VERSION: u8 = 2;
 

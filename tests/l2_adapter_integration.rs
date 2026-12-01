@@ -60,6 +60,22 @@ fn make_persistent_engine(name: &str) -> (MVCCEngine, TempDir, PathBuf) {
     (engine, tmp, db_path)
 }
 
+/// The key the entries are authenticated with.
+///
+/// The serving side puts the check on the entries it hands out and the
+/// reading side verifies it, so every adapter in these tests holds the key.
+///
+/// See RFC-0978 §The requirements, R15.
+const TEST_KEY: [u8; 32] = [0x5Au8; 32];
+
+/// Put the integrity check on an entry, the way the serving side does.
+fn seal(entry: &[u8]) -> Vec<u8> {
+    let check = stoolap::storage::mvcc::wal_manager::mac_entry(&TEST_KEY, entry);
+    let mut sealed = entry.to_vec();
+    sealed.extend_from_slice(&check);
+    sealed
+}
+
 /// Helper: create a wrapped adapter for a given engine.
 fn make_adapter(engine: MVCCEngine) -> (StoolapAdapter, MissionId, NodeId) {
     let mut mission = [0u8; 32];
@@ -67,6 +83,9 @@ fn make_adapter(engine: MVCCEngine) -> (StoolapAdapter, MissionId, NodeId) {
     let mut node = [0u8; 32];
     node[0] = 0xCD;
     let adapter = StoolapAdapter::new(Arc::new(engine), mission, node);
+    adapter
+        .set_integrity_key(TEST_KEY)
+        .expect("the adapter must hold the integrity key");
     (adapter, mission, node)
 }
 /// Helper: commit N rows to a table via the Executor.
@@ -295,8 +314,9 @@ fn l2_t7_error_classification_decryption_failed() {
     let (engine, _, _) = make_persistent_engine("writer");
     let (adapter, _, _) = make_adapter(engine);
 
-    // Bad magic (all zeros ≠ WAL_ENTRY_MAGIC).
-    let bad_magic = vec![0u8; 64];
+    // Bad magic (all zeros ≠ WAL_ENTRY_MAGIC). The entry is authenticated,
+    // so the parse of what the check covers is what fails.
+    let bad_magic = seal(&vec![0u8; 96]);
     let err = adapter
         .apply_wal_entry(&bad_magic)
         .expect_err("bad magic should return Err");
@@ -305,14 +325,15 @@ fn l2_t7_error_classification_decryption_failed() {
         "expected DecryptionFailed, got {err:?}"
     );
 
-    // Too short (less than WAL_HEADER_SIZE + 4 = 36).
+    // Too short to carry a check: there is nothing to verify, so there is
+    // nothing to apply.
     let too_short = vec![0u8; 10];
     let err = adapter
         .apply_wal_entry(&too_short)
         .expect_err("too short should return Err");
     assert!(
-        matches!(err, SyncError::DecryptionFailed),
-        "expected DecryptionFailed, got {err:?}"
+        matches!(err, SyncError::CorruptedWalEntry),
+        "expected CorruptedWalEntry, got {err:?}"
     );
 }
 
@@ -325,7 +346,9 @@ fn l2_t8_error_classification_backend_not_ready_on_closed_engine() {
     engine.close_engine().expect("close");
     let (adapter, _, _) = make_adapter(engine);
 
-    let any_wal_bytes = vec![0u8; 64];
+    // The entry is authenticated, so the refusal is the engine's and not the
+    // check's.
+    let any_wal_bytes = seal(&vec![0u8; 96]);
     let err = adapter
         .apply_wal_entry(&any_wal_bytes)
         .expect_err("closed engine should return Err");

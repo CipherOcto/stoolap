@@ -62,6 +62,7 @@ use octo_sync::types::{
 };
 
 use crate::storage::mvcc::engine::{ApplyWalEntryError, MVCCEngine};
+use crate::storage::mvcc::wal_manager;
 
 /// The StoolapAdapter: implements `DatabaseSyncAdapter` for the Stoolap MVCCEngine.
 ///
@@ -95,6 +96,16 @@ pub struct StoolapAdapter {
     /// `Some((epoch, HashMap))` means the cache is populated for that epoch.
     /// If the current epoch != cached epoch, the cache is rebuilt.
     table_id_cache: Mutex<Option<(u64, std::collections::HashMap<TableId, String>)>>,
+    /// The key the entries are authenticated with.
+    ///
+    /// This is the transport's session key — this tree's mission
+    /// `transport_key` — and it is set when the transport establishes the
+    /// session. `None` means no key has been set, and a reader without a key
+    /// cannot verify an entry, so it refuses the entries rather than applying
+    /// them unverified.
+    ///
+    /// See RFC-0978 §The requirements, R15.
+    integrity_key: Mutex<Option<[u8; 32]>>,
 }
 
 impl std::fmt::Debug for StoolapAdapter {
@@ -130,6 +141,7 @@ impl Clone for StoolapAdapter {
             // — the cipherocto sync engine typically has one adapter per
             // session, and cloning is rare).
             table_id_cache: Mutex::new(None),
+            integrity_key: Mutex::new(None),
         }
     }
 }
@@ -152,7 +164,61 @@ impl StoolapAdapter {
             mission_id_value: mission_id,
             node_id_value: node_id,
             table_id_cache: Mutex::new(None),
+            integrity_key: Mutex::new(None),
         }
+    }
+
+    /// The key the entries are authenticated with, if one has been set.
+    fn integrity_key(&self) -> Option<[u8; 32]> {
+        *self.integrity_key.lock()
+    }
+
+    /// Verify an entry's integrity check, and return the entry's own bytes.
+    ///
+    /// The check is verified **before** the entry is applied, and what is
+    /// applied is the entry without the check: the check is a frame the
+    /// transport put around the entry, and what the log holds is the entry.
+    ///
+    /// A reader that holds no key cannot verify, and a reader that cannot
+    /// verify must refuse rather than accept: an entry that arrives
+    /// unverified is an entry whose flags and whose ordering key are the
+    /// sender's to choose.
+    ///
+    /// See RFC-0978 §The requirements, R15.
+    fn verify_entry(&self, entry: &[u8]) -> Result<Vec<u8>, SyncError> {
+        let key = self.integrity_key().ok_or_else(|| {
+            tracing::error!("the entry cannot be verified: no integrity key is set on the adapter");
+            SyncError::CorruptedWalEntry
+        })?;
+        wal_manager::verify_entry_mac(&key, entry).map_err(|e| {
+            tracing::error!(error = %e, "the entry did not verify");
+            SyncError::CorruptedWalEntry
+        })
+    }
+
+    /// Put the integrity check on an entry the adapter serves.
+    ///
+    /// The check travels **with** the entry and covers the entry's header as
+    /// well as its payload, so a peer cannot change the flags that select the
+    /// parse or the LSN that orders the entry without the change being
+    /// detected.
+    ///
+    /// The check is not stored in the log: it is computed for each entry as
+    /// it is served, so a change of key does not strand the entries the node
+    /// wrote before it.
+    ///
+    /// An adapter with no key serves the entries as they are, and a reader
+    /// that holds a key refuses them — which is the honest outcome: the
+    /// writer could not authenticate what it served.
+    fn seal_entry(&self, entry: &[u8]) -> Vec<u8> {
+        let Some(key) = self.integrity_key() else {
+            return entry.to_vec();
+        };
+        let check = wal_manager::mac_entry(&key, entry);
+        let mut sealed = Vec::with_capacity(entry.len() + wal_manager::WAL_MAC_LEN);
+        sealed.extend_from_slice(entry);
+        sealed.extend_from_slice(&check);
+        sealed
     }
 }
 
@@ -347,10 +413,17 @@ impl DatabaseSyncAdapter for StoolapAdapter {
                 to: to_lsn,
             });
         }
-        self.engine
+        let entries = self
+            .engine
             .lock()
             .read_wal_range(from_lsn, to_lsn)
-            .map_err(|e| SyncError::BackendNotReady(format!("read_wal_range failed: {}", e)))
+            .map_err(|e| SyncError::BackendNotReady(format!("read_wal_range failed: {}", e)))?;
+        // Every entry that is served carries the integrity check, so the peer
+        // that receives it can tell whether the entry — its header included —
+        // is the entry the writer served.
+        //
+        // See RFC-0978 §The requirements, R15.
+        Ok(entries.iter().map(|entry| self.seal_entry(entry)).collect())
     }
 
     fn read_wal_range_with_gaps(&self, from_lsn: Lsn, to_lsn: Lsn) -> Result<WalRange, SyncError> {
@@ -368,7 +441,11 @@ impl DatabaseSyncAdapter for StoolapAdapter {
                 SyncError::BackendNotReady(format!("read_wal_range_with_gaps failed: {}", e))
             })?;
         Ok(WalRange {
-            entries,
+            // The entries carry the integrity check, as they do on the
+            // serving path without gaps.
+            //
+            // See RFC-0978 §The requirements, R15.
+            entries: entries.iter().map(|entry| self.seal_entry(entry)).collect(),
             gaps: gaps
                 .into_iter()
                 .map(|gap| WalGap {
@@ -410,6 +487,19 @@ impl DatabaseSyncAdapter for StoolapAdapter {
     }
 
     fn apply_wal_entry(&self, entry: &[u8]) -> Result<(), SyncError> {
+        // The entry's integrity check is verified **before** the entry is
+        // applied, and the entry that is applied is the entry without the
+        // check: the check is a frame the transport put around the entry, and
+        // what the log holds is the entry.
+        //
+        // A reader that holds no key cannot verify, and a reader that cannot
+        // verify must refuse rather than accept: an entry that arrives
+        // unverified is an entry whose flags and whose ordering key are the
+        // sender's to choose.
+        //
+        // See RFC-0978 §The requirements, R15.
+        let verified = self.verify_entry(entry)?;
+
         // Use apply_wal_entry_relay (not apply_wal_entry_bytes) to support
         // chain relay topologies (RFC-0862 §4.3.3.1). The relay method:
         // 1. Applies to in-memory MVCC state (same as apply_wal_entry_bytes)
@@ -421,8 +511,20 @@ impl DatabaseSyncAdapter for StoolapAdapter {
         // the entry was durable and readable when it was neither.
         self.engine
             .lock()
-            .apply_wal_entry_relay(entry)
+            .apply_wal_entry_relay(&verified)
             .map_err(map_apply_error)
+    }
+
+    /// Set the key the entries are authenticated with.
+    ///
+    /// The key is the transport's session key — this tree's mission
+    /// `transport_key` — and the transport sets it when the session is
+    /// established.
+    ///
+    /// See RFC-0978 §The requirements, R15.
+    fn set_integrity_key(&self, key: [u8; 32]) -> Result<(), SyncError> {
+        *self.integrity_key.lock() = Some(key);
+        Ok(())
     }
 
     /// Apply a batch of entries, stopping exactly at the first failure.
@@ -447,7 +549,21 @@ impl DatabaseSyncAdapter for StoolapAdapter {
         let engine = self.engine.lock();
         let mut applied = 0u32;
         for (index, entry) in entries.iter().enumerate() {
-            if let Err(error) = engine.apply_wal_entry_relay(entry) {
+            // Every entry is verified before it is applied, exactly as the
+            // single-entry path does.
+            //
+            // See RFC-0978 §The requirements, R15.
+            let verified = match self.verify_entry(entry) {
+                Ok(verified) => verified,
+                Err(error) => {
+                    return Err(BatchApplyFailure {
+                        applied,
+                        failed_at: index as u32,
+                        error,
+                    });
+                }
+            };
+            if let Err(error) = engine.apply_wal_entry_relay(&verified) {
                 // The prefix ends here. The entries after this one are not
                 // applied, and the reader holds exactly what was applied
                 // before the failure.
@@ -676,7 +792,33 @@ mod tests {
         engine
     }
 
+    /// The key the entries are authenticated with in these tests.
+    fn test_key() -> [u8; 32] {
+        [0x5Au8; 32]
+    }
+
+    /// Put the integrity check on an entry, the way the serving side does.
+    fn seal(key: &[u8; 32], entry: &[u8]) -> Vec<u8> {
+        let check = crate::storage::mvcc::wal_manager::mac_entry(key, entry);
+        let mut sealed = entry.to_vec();
+        sealed.extend_from_slice(&check);
+        sealed
+    }
+
+    /// An adapter that holds the integrity key.
+    ///
+    /// An adapter without a key cannot verify an entry, and a reader that
+    /// cannot verify must refuse the entry rather than apply it unverified.
+    fn adapter_with_key(engine: Arc<MVCCEngine>) -> StoolapAdapter {
+        let adapter = StoolapAdapter::new(engine, mission_id(), node_id());
+        adapter.set_integrity_key(test_key()).unwrap();
+        adapter
+    }
+
     /// A replicated insert of one row, carrying the writer's key.
+    ///
+    /// The bytes carry the integrity check, because the entries a test
+    /// applies arrive the way a peer receives them: already checked.
     fn keyed_insert(writer_epoch: u64, writer_lsn: u64, row_id: i64) -> Vec<u8> {
         keyed_insert_into("users", writer_epoch, writer_lsn, row_id)
     }
@@ -706,7 +848,7 @@ mod tests {
         let mut entry = WALEntry::new(1, table.to_string(), row_id, WALOperationType::Insert, data);
         entry.writer_epoch = writer_epoch;
         entry.writer_lsn = writer_lsn;
-        entry.encode()
+        seal(&test_key(), &entry.encode())
     }
 
     fn mission_id() -> MissionId {
@@ -771,7 +913,7 @@ mod tests {
         //
         // See RFC-0978 §The requirements, R10 and R17.
         let engine = Arc::new(engine_with_users());
-        let adapter = StoolapAdapter::new(Arc::clone(&engine), mission_id(), node_id());
+        let adapter = adapter_with_key(Arc::clone(&engine));
 
         assert!(
             adapter.held_writer_state(9).unwrap().is_none(),
@@ -905,21 +1047,30 @@ mod tests {
         let engine = MVCCEngine::in_memory();
         engine.open_engine().unwrap();
         let engine = Arc::new(engine);
-        let adapter = StoolapAdapter::new(Arc::clone(&engine), mission_id(), node_id());
-        let bad_bytes = vec![0u8; 64]; // wrong magic
+        let adapter = adapter_with_key(Arc::clone(&engine));
+        // An entry that is authenticated but malformed: the check verifies,
+        // and the parse of what it covers fails.
+        let bad_bytes = vec![0u8; 96]; // wrong magic
+        let bad_bytes = seal(&test_key(), &bad_bytes);
         let err = adapter.apply_wal_entry(&bad_bytes).unwrap_err();
         assert!(matches!(err, SyncError::DecryptionFailed), "got: {:?}", err);
     }
 
     #[test]
-    fn apply_wal_entry_too_short_returns_decryption_failed() {
+    fn an_entry_too_short_to_carry_a_check_is_refused() {
         let engine = MVCCEngine::in_memory();
         engine.open_engine().unwrap();
         let engine = Arc::new(engine);
-        let adapter = StoolapAdapter::new(Arc::clone(&engine), mission_id(), node_id());
-        let bad_bytes = vec![0u8; 10]; // less than WAL_HEADER_SIZE (32) + 4
+        let adapter = adapter_with_key(Arc::clone(&engine));
+        // Too short to hold a header, a CRC and a check: there is nothing to
+        // verify, so there is nothing to apply.
+        let bad_bytes = vec![0u8; 10];
         let err = adapter.apply_wal_entry(&bad_bytes).unwrap_err();
-        assert!(matches!(err, SyncError::DecryptionFailed), "got: {:?}", err);
+        assert!(
+            matches!(err, SyncError::CorruptedWalEntry),
+            "got: {:?}",
+            err
+        );
     }
 
     #[test]
@@ -927,13 +1078,106 @@ mod tests {
         let engine = MVCCEngine::in_memory();
         engine.open_engine().unwrap();
         let engine = Arc::new(engine);
-        let adapter = StoolapAdapter::new(Arc::clone(&engine), mission_id(), node_id());
-        // Build a 64-byte payload with the correct magic but wrong version.
-        let mut bad_bytes = vec![0u8; 64];
+        let adapter = adapter_with_key(Arc::clone(&engine));
+        // Build a payload with the correct magic but wrong version.
+        let mut bad_bytes = vec![0u8; 96];
         bad_bytes[0..4].copy_from_slice(&WAL_ENTRY_MAGIC.to_le_bytes());
         bad_bytes[4] = 99; // wrong version
+        let bad_bytes = seal(&test_key(), &bad_bytes);
         let err = adapter.apply_wal_entry(&bad_bytes).unwrap_err();
         assert!(matches!(err, SyncError::DecryptionFailed), "got: {:?}", err);
+    }
+
+    /// An entry whose **header** was changed does not verify.
+    ///
+    /// The header holds the flags that select the parse and the LSN that
+    /// orders the entry, so a check over the payload alone would let both be
+    /// changed without detection. The check here covers the header, and this
+    /// is what says so.
+    ///
+    /// See RFC-0978 §The requirements, R15.
+    #[test]
+    fn an_entry_whose_header_was_changed_does_not_verify() {
+        let engine = Arc::new(engine_with_users());
+        let adapter = adapter_with_key(Arc::clone(&engine));
+
+        let sealed = keyed_insert(7, 1, 1);
+        let mut tampered = sealed.clone();
+        // The LSN is at offset 8, in the header. Change it and the check no
+        // longer covers what the reader is about to apply.
+        tampered[8] ^= 0xFF;
+
+        let err = adapter.apply_wal_entry(&tampered).unwrap_err();
+        assert!(
+            matches!(err, SyncError::CorruptedWalEntry),
+            "a changed header must not verify: got {:?}",
+            err
+        );
+        let store = engine.get_version_store("users").unwrap();
+        assert_eq!(store.row_count(), 0, "the entry was not applied");
+    }
+
+    /// An entry that carries no check is refused.
+    ///
+    /// The presence of the check is decided by the length and not by a flag:
+    /// a flag that says "there is no check here" is a bit that can be flipped
+    /// to skip the check.
+    ///
+    /// See RFC-0978 §The requirements, R15.
+    #[test]
+    fn an_entry_without_a_check_is_refused() {
+        let engine = Arc::new(engine_with_users());
+        let adapter = adapter_with_key(Arc::clone(&engine));
+
+        // The entry as the log holds it, with no check on it.
+        let mut unsealed = keyed_insert(7, 1, 1);
+        unsealed.truncate(unsealed.len() - crate::storage::mvcc::wal_manager::WAL_MAC_LEN);
+
+        let err = adapter.apply_wal_entry(&unsealed).unwrap_err();
+        assert!(
+            matches!(err, SyncError::CorruptedWalEntry),
+            "an entry without a check must be refused: got {:?}",
+            err
+        );
+    }
+
+    /// An entry sealed under another key does not verify.
+    #[test]
+    fn an_entry_sealed_under_another_key_does_not_verify() {
+        let engine = Arc::new(engine_with_users());
+        let adapter = adapter_with_key(Arc::clone(&engine));
+
+        let sealed = keyed_insert(7, 1, 1);
+        let other = seal(&[0x11u8; 32], &sealed[..sealed.len() - 32]);
+
+        let err = adapter.apply_wal_entry(&other).unwrap_err();
+        assert!(
+            matches!(err, SyncError::CorruptedWalEntry),
+            "an entry sealed under another key must not verify: got {:?}",
+            err
+        );
+    }
+
+    /// An adapter that holds no key refuses the entries it applies.
+    ///
+    /// A reader that cannot verify must refuse rather than accept: an entry
+    /// that arrives unverified is an entry whose flags and whose ordering key
+    /// are the sender's to choose.
+    ///
+    /// See RFC-0978 §The requirements, R15.
+    #[test]
+    fn an_adapter_without_a_key_refuses_the_entries_it_applies() {
+        let engine = Arc::new(engine_with_users());
+        let adapter = StoolapAdapter::new(Arc::clone(&engine), mission_id(), node_id());
+
+        let err = adapter.apply_wal_entry(&keyed_insert(7, 1, 1)).unwrap_err();
+        assert!(
+            matches!(err, SyncError::CorruptedWalEntry),
+            "an entry that cannot be verified must be refused: got {:?}",
+            err
+        );
+        let store = engine.get_version_store("users").unwrap();
+        assert_eq!(store.row_count(), 0, "the entry was not applied");
     }
 
     #[test]
@@ -951,7 +1195,7 @@ mod tests {
         //
         // See RFC-0978 §The requirements, R11.
         let engine = Arc::new(engine_with_users());
-        let adapter = StoolapAdapter::new(Arc::clone(&engine), mission_id(), node_id());
+        let adapter = adapter_with_key(Arc::clone(&engine));
 
         let entries = vec![
             keyed_insert(7, 1, 1),
@@ -1010,7 +1254,7 @@ mod tests {
     #[test]
     fn a_batch_that_applies_says_what_it_applied() {
         let engine = Arc::new(engine_with_users());
-        let adapter = StoolapAdapter::new(Arc::clone(&engine), mission_id(), node_id());
+        let adapter = adapter_with_key(Arc::clone(&engine));
 
         let entries = vec![keyed_insert(7, 1, 1), keyed_insert(7, 2, 2)];
         let outcome = adapter
@@ -1124,6 +1368,76 @@ mod tests {
             adapter.read_wal_range_with_gaps(3, 2),
             Err(SyncError::InvalidLsnRange { from: 3, to: 2 })
         ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The entries the adapter serves carry the integrity check, and a reader
+    /// that holds the key applies what the writer served.
+    ///
+    /// This is the serving half of the contract: the check travels with the
+    /// entry, and the reader verifies it before the entry is applied.
+    ///
+    /// See RFC-0978 §The requirements, R15.
+    #[test]
+    fn a_served_entry_carries_the_integrity_check() {
+        use crate::sync_adapter::SyncConfig;
+        use std::env;
+
+        let tmp = env::temp_dir().join(format!("stoolap_sync_mac_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let dsn = format!("file://{}/db", tmp.join("test.db").to_str().unwrap());
+
+        // The writer has a log, so it has something to serve.
+        let (db, adapter) =
+            crate::Database::open_with_sync(&dsn, SyncConfig::new(mission_id(), node_id()))
+                .unwrap();
+        adapter.set_integrity_key(test_key()).unwrap();
+
+        db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)", ())
+            .expect("the table must be created");
+        db.execute("INSERT INTO users (id, name) VALUES (1, 'a')", ())
+            .expect("the row must be inserted");
+
+        // What the writer serves carries the check. The range holds the
+        // schema's own entry and the commit marker as well as the insert, so
+        // the insert is picked out of it.
+        use crate::storage::mvcc::wal_manager::{WALEntry, WALOperationType, WAL_HEADER_SIZE};
+        let served = adapter.read_wal_range(1, 64).unwrap();
+        let mut insert = None;
+        for entry in &served {
+            let body = crate::storage::mvcc::wal_manager::verify_entry_mac(&test_key(), entry)
+                .expect("every served entry must verify under the key");
+            assert_eq!(
+                body.len() + crate::storage::mvcc::wal_manager::WAL_MAC_LEN,
+                entry.len(),
+                "the check is the frame around the entry"
+            );
+            let decoded = WALEntry::decode(
+                &body[..WAL_HEADER_SIZE as usize],
+                &body[WAL_HEADER_SIZE as usize..],
+            )
+            .expect("the served entry must decode");
+            if decoded.operation == WALOperationType::Insert {
+                insert = Some(entry.clone());
+                break;
+            }
+        }
+        let served = insert.expect("the writer serves the insert it holds");
+
+        // And a reader that holds the key applies what the writer served.
+        let reader_engine = Arc::new(engine_with_users());
+        let reader = adapter_with_key(Arc::clone(&reader_engine));
+        reader
+            .apply_wal_entry(&served)
+            .expect("the served entry must be applied by a reader that holds the key");
+        let store = reader_engine.get_version_store("users").unwrap();
+        assert_eq!(
+            store.row_count(),
+            1,
+            "the served entry landed on the reader"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
