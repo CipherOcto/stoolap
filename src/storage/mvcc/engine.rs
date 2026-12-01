@@ -4889,6 +4889,20 @@ impl MVCCEngine {
     ///
     /// See RFC-0978 §The requirements, R10 and R17.
     pub fn held_writer_state(&self, writer_epoch: u64) -> Option<HeldWriterState> {
+        // The node holds its **own** writer's entries by writing them: they
+        // are in its own log, and it is the writer. The applied window
+        // tracks the **replicated** writers — a writer's order as this node
+        // sees it — so the node's own writer is not in the window, and it is
+        // answered here.
+        //
+        // The cut is this node's own LSN, which is the number space its own
+        // entries live in.
+        if writer_epoch != 0 && writer_epoch == self.own_writer_epoch() {
+            return Some(HeldWriterState {
+                held_lsn: self.current_wal_lsn(),
+                holds_state: true,
+            });
+        }
         self.applied_keys.lock().unwrap().held_state(writer_epoch)
     }
 
@@ -5041,7 +5055,26 @@ impl MVCCEngine {
     ///
     /// See RFC-0978 §The requirements, R14 and R17.
     pub fn held_writers(&self) -> Vec<(u64, HeldWriterState)> {
-        self.applied_keys.lock().unwrap().held_states()
+        let mut held = self.applied_keys.lock().unwrap().held_states();
+        // The node's own writer is held by definition, and it is not in the
+        // applied window: the window tracks the writers this node
+        // **replicated**, and the node's own entries are not a replication
+        // of anything.
+        //
+        // A peer that asks this node for entries has to know that the node
+        // is a writer at all, and a node that held nothing would say so by
+        // holding nothing — which is a reader's answer, not a writer's.
+        let own = self.own_writer_epoch();
+        if own != 0 && !held.iter().any(|(epoch, _)| *epoch == own) {
+            held.push((
+                own,
+                HeldWriterState {
+                    held_lsn: self.current_wal_lsn(),
+                    holds_state: true,
+                },
+            ));
+        }
+        held
     }
 
     /// Read the WAL entries the writer can serve for a range, and the holes
