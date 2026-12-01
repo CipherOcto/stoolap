@@ -67,7 +67,7 @@ jobs:
       run: cargo clippy --all-targets --all-features -- -D warnings
 
   test:
-    name: Test (all features)
+    name: Test (the replication surface)
     runs-on: ubuntu-latest
     steps:
     - name: Free disk space (Linux)
@@ -86,13 +86,22 @@ jobs:
     - name: Cache
       uses: Swatinem/rust-cache@v2
 
-    # The whole suite, with the `sync` feature on: the replication adapter,
-    # the adapter's integration tests, and everything the default features
-    # carry.
+    # The replication surface, with the `sync` feature on: the library's own
+    # tests (the version store, the WAL manager, the engine's apply path, and
+    # the adapter that sits on top of them), and the adapter's integration
+    # tests.
     #
-    # Not `--all-features`: that set includes the semantic (candle), duckdb
-    # and sqlite features, whose builds dominate the run and whose code this
-    # line does not touch. The lint job above still checks every feature, so
-    # nothing is uncompiled — only unrun.
-    - name: Run tests
-      run: cargo test --features sync
+    # Scoped to `--lib` and one integration binary on purpose. A bare
+    # `cargo test` builds **every** integration-test binary in the tree, and
+    # this fork has dozens of them: the run is dominated by that build and
+    # takes hours on a two-core runner, so the gate is a gate nobody reads.
+    # The fork's own CI runs the whole suite on its own branch; this line
+    # checks the code it touches.
+    #
+    # The lint job above compiles every feature, so nothing here is unbuilt —
+    # only unrun.
+    - name: Run the library tests
+      run: cargo test --features sync --lib
+
+    - name: Run the adapter's integration tests
+      run: cargo test --features sync --test l2_adapter_integration
