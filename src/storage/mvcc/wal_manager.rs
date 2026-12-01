@@ -2031,6 +2031,144 @@ impl WALManager {
         Ok((entries, gaps))
     }
 
+    /// Read the entries of **one writer**, in that writer's number space.
+    ///
+    /// A node that holds another writer's entries has a log with entries of
+    /// several writers in it, and each entry carries its own key: the
+    /// writer's epoch and the writer's LSN. The **local** LSN space is this
+    /// node's own, so a range in the local space says nothing about a
+    /// writer's range — and the serving side cannot answer a request for a
+    /// writer it holds by reading the local range.
+    ///
+    /// So the serving side reads **by writer**: the entries of the named
+    /// writer, in the named writer's number space, and the holes in that
+    /// space.
+    ///
+    /// The entries of a transaction that **aborted** are not served, and
+    /// their slots are not holes either: the node holds them, and the
+    /// transaction will never commit, so no entry is missing from the
+    /// writer's log. A node that holds **nothing** of the writer says so by
+    /// holding nothing — it does not name a hole in a writer it never saw.
+    ///
+    /// See RFC-0978 §The requirements, R14.
+    pub fn read_entries_for_writer(
+        &self,
+        writer_epoch: u64,
+        from_writer_lsn: u64,
+        to_writer_lsn: u64,
+    ) -> Result<(Vec<WALEntry>, Vec<LogGap>)> {
+        if from_writer_lsn > to_writer_lsn {
+            return Err(Error::internal(format!(
+                "read_entries_for_writer: from ({from_writer_lsn}) > to ({to_writer_lsn})"
+            )));
+        }
+        self.flush()?;
+
+        // The slots this node holds of this writer. A slot the node does not
+        // hold is a hole in the writer's order; a slot it holds is not.
+        let mut held: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mut served: Vec<WALEntry> = Vec::new();
+        let mut aborted_txns: I64Set = I64Set::new();
+
+        for wal_path in self.log_files() {
+            let mut file = match File::open(&wal_path) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            loop {
+                let mut header_buf = [0u8; WAL_HEADER_SIZE as usize];
+                match file.read_exact(&mut header_buf) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(_) => break,
+                }
+                let magic = u32::from_le_bytes(header_buf[0..4].try_into().unwrap());
+                if magic != WAL_ENTRY_MAGIC || header_buf[4] != WAL_FORMAT_VERSION {
+                    break;
+                }
+                let entry_size =
+                    u32::from_le_bytes(header_buf[24..28].try_into().unwrap()) as usize;
+                if entry_size > 64 * 1024 * 1024 {
+                    break;
+                }
+                let mut data = vec![0u8; entry_size + 4];
+                if file.read_exact(&mut data).is_err() {
+                    break;
+                }
+                let entry = match WALEntry::decode(&header_buf[..], &data) {
+                    Ok(entry) => entry,
+                    // The entry cannot be read. It belongs to no writer this
+                    // node can name, so it is not this writer's hole.
+                    Err(_) => continue,
+                };
+                if entry.writer_epoch != writer_epoch {
+                    continue;
+                }
+                held.insert(entry.writer_lsn);
+                if entry.is_abort_marker() {
+                    // The writer knows this transaction will never commit.
+                    aborted_txns.insert(entry.txn_id);
+                    continue;
+                }
+                if entry.writer_lsn >= from_writer_lsn && entry.writer_lsn <= to_writer_lsn {
+                    served.push(entry);
+                }
+            }
+        }
+
+        // The entries of an aborted transaction are not served.
+        served.retain(|entry| !aborted_txns.contains(entry.txn_id));
+        served.sort_by_key(|entry| entry.writer_lsn);
+
+        // The holes in the writer's space. A node that holds nothing of this
+        // writer names no hole: it has never seen the writer's log.
+        let mut gaps: Vec<LogGap> = Vec::new();
+        if !held.is_empty() {
+            let mut expected = from_writer_lsn;
+            for slot in held.range(from_writer_lsn..=to_writer_lsn) {
+                let slot = *slot;
+                if slot > expected {
+                    gaps.push(LogGap {
+                        from_lsn: expected,
+                        to_lsn: Some(slot - 1),
+                        reason: "the writer's entries are missing here".to_string(),
+                    });
+                }
+                expected = slot + 1;
+            }
+            if expected <= to_writer_lsn {
+                gaps.push(LogGap {
+                    from_lsn: expected,
+                    to_lsn: Some(to_writer_lsn),
+                    reason: "the log does not reach that far".to_string(),
+                });
+            }
+        }
+
+        Ok((served, gaps))
+    }
+
+    /// The log files, oldest first.
+    fn log_files(&self) -> Vec<PathBuf> {
+        let mut wal_files: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&self.path) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if (name.starts_with("wal-") || name.starts_with("wal_")) && name.ends_with(".log")
+                {
+                    wal_files.push(entry.path());
+                }
+            }
+        }
+        wal_files.sort_by_key(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(Self::extract_lsn_from_filename)
+                .unwrap_or(0)
+        });
+        wal_files
+    }
+
     pub fn replay_two_phase<F>(
         &self,
         from_lsn: u64,

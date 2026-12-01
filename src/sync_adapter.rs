@@ -430,17 +430,32 @@ fn find_table_name_by_id(
 }
 
 impl DatabaseSyncAdapter for StoolapAdapter {
-    fn read_wal_range(&self, from_lsn: Lsn, to_lsn: Lsn) -> Result<ServedRange, SyncError> {
+    fn read_wal_range(
+        &self,
+        writer_epoch: WriterEpoch,
+        from_lsn: Lsn,
+        to_lsn: Lsn,
+    ) -> Result<ServedRange, SyncError> {
         if from_lsn > to_lsn {
             return Err(SyncError::InvalidLsnRange {
                 from: from_lsn,
                 to: to_lsn,
             });
         }
-        let (writer_epoch, entries) = self
-            .engine
-            .lock()
-            .read_wal_range(from_lsn, to_lsn)
+        let engine = self.engine.lock();
+        // Zero means "the writer you are": this node's own writer. A named
+        // writer is served in that writer's number space, under that
+        // writer's epoch — a node that holds another writer's entries
+        // serves them as that writer's, and not as its own.
+        //
+        // See RFC-0978 §The requirements, R14 and R17.
+        let epoch = if writer_epoch == 0 {
+            engine.own_writer_epoch()
+        } else {
+            writer_epoch
+        };
+        let (epoch, entries) = engine
+            .read_wal_range_for_writer(epoch, from_lsn, to_lsn)
             .map_err(|e| SyncError::BackendNotReady(format!("read_wal_range failed: {}", e)))?;
         // Every entry that is served carries the integrity check, so the peer
         // that receives it can tell whether the entry — its header included —
@@ -448,22 +463,31 @@ impl DatabaseSyncAdapter for StoolapAdapter {
         //
         // See RFC-0978 §The requirements, R15.
         Ok(ServedRange {
-            writer_epoch,
+            writer_epoch: epoch,
             entries: entries.iter().map(|entry| self.seal_entry(entry)).collect(),
         })
     }
 
-    fn read_wal_range_with_gaps(&self, from_lsn: Lsn, to_lsn: Lsn) -> Result<WalRange, SyncError> {
+    fn read_wal_range_with_gaps(
+        &self,
+        writer_epoch: WriterEpoch,
+        from_lsn: Lsn,
+        to_lsn: Lsn,
+    ) -> Result<WalRange, SyncError> {
         if from_lsn > to_lsn {
             return Err(SyncError::InvalidLsnRange {
                 from: from_lsn,
                 to: to_lsn,
             });
         }
-        let (writer_epoch, entries, gaps) = self
-            .engine
-            .lock()
-            .read_wal_range_with_gaps(from_lsn, to_lsn)
+        let engine = self.engine.lock();
+        let epoch = if writer_epoch == 0 {
+            engine.own_writer_epoch()
+        } else {
+            writer_epoch
+        };
+        let (writer_epoch, entries, gaps) = engine
+            .read_wal_range_for_writer_with_gaps(epoch, from_lsn, to_lsn)
             .map_err(|e| {
                 SyncError::BackendNotReady(format!("read_wal_range_with_gaps failed: {}", e))
             })?;
@@ -486,6 +510,24 @@ impl DatabaseSyncAdapter for StoolapAdapter {
                 })
                 .collect(),
         })
+    }
+
+    fn held_writers(&self) -> Result<Vec<WriterState>, SyncError> {
+        // The writers this node holds something of: its own, and any writer
+        // whose entries it relayed. A peer that has to ask this node for a
+        // writer's entries needs to know that it is there.
+        //
+        // See RFC-0978 §The requirements, R14 and R17.
+        let engine = self.engine.lock();
+        Ok(engine
+            .held_writers()
+            .into_iter()
+            .map(|(writer_epoch, state)| WriterState {
+                writer_epoch,
+                held_lsn: state.held_lsn,
+                holds_state: state.holds_state,
+            })
+            .collect())
     }
 
     fn current_lsn(&self) -> Result<Lsn, SyncError> {
@@ -990,7 +1032,7 @@ mod tests {
     fn read_wal_range_invalid_returns_err() {
         let engine = Arc::new(MVCCEngine::in_memory());
         let adapter = StoolapAdapter::new(Arc::clone(&engine), mission_id(), node_id());
-        let err = adapter.read_wal_range(10, 5).unwrap_err();
+        let err = adapter.read_wal_range(0, 10, 5).unwrap_err();
         assert_eq!(err, SyncError::InvalidLsnRange { from: 10, to: 5 });
     }
 
@@ -998,7 +1040,7 @@ mod tests {
     fn read_wal_range_empty_when_no_persistence() {
         let engine = Arc::new(MVCCEngine::in_memory());
         let adapter = StoolapAdapter::new(Arc::clone(&engine), mission_id(), node_id());
-        let served = adapter.read_wal_range(0, 100).unwrap();
+        let served = adapter.read_wal_range(0, 0, 100).unwrap();
         assert!(served.entries.is_empty());
     }
 
@@ -1387,7 +1429,7 @@ mod tests {
 
         // A range the log does not reach: the tail is a gap, not a silent
         // short read.
-        let range = adapter.read_wal_range_with_gaps(1, 50).unwrap();
+        let range = adapter.read_wal_range_with_gaps(0, 1, 50).unwrap();
         assert!(range.entries.is_empty());
         assert_eq!(range.gaps.len(), 1);
         assert_eq!(range.gaps[0].from_lsn, 1);
@@ -1396,7 +1438,7 @@ mod tests {
 
         // An invalid range is refused, exactly as the plain read refuses it.
         assert!(matches!(
-            adapter.read_wal_range_with_gaps(3, 2),
+            adapter.read_wal_range_with_gaps(0, 3, 2),
             Err(SyncError::InvalidLsnRange { from: 3, to: 2 })
         ));
 
@@ -1435,7 +1477,7 @@ mod tests {
         // schema's own entry and the commit marker as well as the insert, so
         // the insert is picked out of it.
         use crate::storage::mvcc::wal_manager::{WALEntry, WALOperationType, WAL_HEADER_SIZE};
-        let served = adapter.read_wal_range(1, 64).unwrap();
+        let served = adapter.read_wal_range(0, 1, 64).unwrap();
         let mut insert = None;
         for entry in &served.entries {
             let body = crate::storage::mvcc::wal_manager::verify_entry_mac(&test_key(), entry)

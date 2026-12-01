@@ -258,6 +258,21 @@ impl AppliedKeys {
         }
     }
 
+    /// The writers this reader holds something of, and what it holds of
+    /// each.
+    ///
+    /// The statement is per writer, so a reader that holds two writers says
+    /// two things — and a peer that has to ask one of them for the other's
+    /// entries needs to know that both are there.
+    ///
+    /// See RFC-0978 §The requirements, R14 and R17.
+    pub fn held_states(&self) -> Vec<(u64, HeldWriterState)> {
+        self.base
+            .keys()
+            .filter_map(|epoch| self.held_state(*epoch).map(|state| (*epoch, state)))
+            .collect()
+    }
+
     /// The reader's statement of what it holds of one writer.
     ///
     /// `None` means the reader holds nothing of that writer at all: it has

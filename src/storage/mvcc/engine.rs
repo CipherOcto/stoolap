@@ -4958,6 +4958,92 @@ impl MVCCEngine {
         Ok((writer_epoch.unwrap_or(0), entries))
     }
 
+    /// This node's own writer epoch.
+    ///
+    /// The epoch is the number space this node's own entries live in. Zero
+    /// is never handed out — it means "this entry carries no writer key" —
+    /// so zero is free to mean "the writer you are" on the wire.
+    pub fn own_writer_epoch(&self) -> u64 {
+        self.persistence
+            .as_ref()
+            .as_ref()
+            .and_then(|pm| pm.writer_epoch())
+            .unwrap_or(0)
+    }
+
+    /// Read the entries of **one writer**, in that writer's number space.
+    ///
+    /// This is the relay's serving half. A node that holds another writer's
+    /// entries has a log with entries of several writers in it, and the
+    /// local LSN space is this node's own — so a request for a writer's
+    /// range cannot be answered by reading the local range. The request
+    /// names the writer, and the entries are read **by writer**: the named
+    /// writer's entries, in the named writer's number space, and the range
+    /// names the writer it belongs to.
+    ///
+    /// A range that spans two writers is therefore not served at all: the
+    /// range names one writer and carries that writer's entries, or it is
+    /// refused.
+    ///
+    /// See RFC-0978 §The requirements, R14 and R17.
+    pub fn read_wal_range_for_writer(
+        &self,
+        writer_epoch: u64,
+        from_writer_lsn: u64,
+        to_writer_lsn: u64,
+    ) -> Result<(u64, Vec<Vec<u8>>)> {
+        if from_writer_lsn > to_writer_lsn {
+            return Err(Error::internal(format!(
+                "read_wal_range_for_writer: from ({from_writer_lsn}) > to ({to_writer_lsn})"
+            )));
+        }
+        let pm = match self.persistence.as_ref().as_ref() {
+            Some(pm) if pm.is_enabled() => pm,
+            // No persistence, no log, and so no writer's entries to serve.
+            _ => return Ok((writer_epoch, Vec::new())),
+        };
+        let (entries, _gaps) =
+            pm.read_entries_for_writer(writer_epoch, from_writer_lsn, to_writer_lsn)?;
+        let encoded = entries.into_iter().map(|entry| entry.encode()).collect();
+        Ok((writer_epoch, encoded))
+    }
+
+    /// Read the entries of **one writer**, in that writer's number space, and
+    /// the holes in that space.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R14.
+    pub fn read_wal_range_for_writer_with_gaps(
+        &self,
+        writer_epoch: u64,
+        from_writer_lsn: u64,
+        to_writer_lsn: u64,
+    ) -> Result<(u64, Vec<Vec<u8>>, Vec<LogGap>)> {
+        if from_writer_lsn > to_writer_lsn {
+            return Err(Error::internal(format!(
+                "read_wal_range_for_writer_with_gaps: from ({from_writer_lsn}) > to ({to_writer_lsn})"
+            )));
+        }
+        let pm = match self.persistence.as_ref().as_ref() {
+            Some(pm) if pm.is_enabled() => pm,
+            _ => return Ok((writer_epoch, Vec::new(), Vec::new())),
+        };
+        let (entries, gaps) =
+            pm.read_entries_for_writer(writer_epoch, from_writer_lsn, to_writer_lsn)?;
+        let encoded = entries.into_iter().map(|entry| entry.encode()).collect();
+        Ok((writer_epoch, encoded, gaps))
+    }
+
+    /// The writers this node holds something of, and what it holds of each.
+    ///
+    /// A node that relays another writer's entries holds that writer as
+    /// well as its own, and a peer that has to ask it for the other's
+    /// entries needs to know that it is there.
+    ///
+    /// See RFC-0978 §The requirements, R14 and R17.
+    pub fn held_writers(&self) -> Vec<(u64, HeldWriterState)> {
+        self.applied_keys.lock().unwrap().held_states()
+    }
+
     /// Read the WAL entries the writer can serve for a range, and the holes
     /// in it.
     ///
@@ -8090,6 +8176,137 @@ mod tests {
         assert!(
             err.to_string().contains("two writers"),
             "the refusal must name the fault: {err}"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A relay serves another writer's entries under **that** writer's
+    /// epoch.
+    ///
+    /// The relay's own log is in the relay's own number space, and the
+    /// entries it holds of another writer are in that writer's space. So the
+    /// serving side reads **by writer**: the entries of the named writer, in
+    /// that writer's number space, named with that writer's epoch.
+    ///
+    /// See RFC-0978 §The requirements, R14.
+    #[test]
+    fn a_relay_serves_another_writers_entries_under_that_writers_epoch() {
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let db_path = tmp.path().join("relay_serving.db");
+        let config =
+            crate::storage::config::Config::with_path(db_path.to_string_lossy().into_owned());
+        let engine = MVCCEngine::new(config);
+        engine.open_engine().unwrap();
+        let schema = SchemaBuilder::new("users")
+            .column("id", DataType::Integer, false, true)
+            .column("name", DataType::Text, true, false)
+            .build();
+        engine.create_table(schema).unwrap();
+
+        // The relay's own writer.
+        let own_epoch = engine.own_writer_epoch();
+        assert_ne!(own_epoch, 0, "a writer's epoch is never zero");
+
+        // A relayed entry of writer 7, in that writer's own number space.
+        let entry = keyed_insert_entry(7, 1, 1);
+        engine
+            .apply_wal_entry_relay(&entry.encode())
+            .expect("the relayed entry must be applied");
+        let mut commit = WALEntry::commit(1);
+        commit.writer_epoch = 7;
+        commit.writer_lsn = 2;
+        engine
+            .apply_wal_entry_relay(&commit.encode())
+            .expect("the relayed commit must be applied");
+
+        // The relay serves writer 7's entries, under writer 7's epoch.
+        let (epoch, entries) = engine
+            .read_wal_range_for_writer(7, 1, 64)
+            .expect("the writer's range must be served");
+        assert_eq!(epoch, 7, "the range names the writer it belongs to");
+        assert!(
+            !entries.is_empty(),
+            "the relay holds the writer's entries and serves them"
+        );
+
+        // And the relay's own range holds the relay's own entries, and not
+        // the other writer's: the two are in two number spaces.
+        let (own, own_entries) = engine
+            .read_wal_range_for_writer(own_epoch, 1, 64)
+            .expect("the own writer's range must be served");
+        assert_eq!(own, own_epoch);
+        assert!(
+            !own_entries.is_empty(),
+            "the relay serves its own writer's entries too"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A writer the node does not hold is served as an empty range that
+    /// **names** it.
+    ///
+    /// The peer is told which writer it is about and that there is nothing
+    /// of it. A range with no writer in it would leave the peer unable to
+    /// tell an empty writer from a writer it never heard of.
+    ///
+    /// See RFC-0978 §The requirements, R14.
+    #[test]
+    fn a_writer_the_node_does_not_hold_is_served_as_an_empty_range_naming_it() {
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let db_path = tmp.path().join("no_such_writer.db");
+        let config =
+            crate::storage::config::Config::with_path(db_path.to_string_lossy().into_owned());
+        let engine = MVCCEngine::new(config);
+        engine.open_engine().unwrap();
+        let schema = SchemaBuilder::new("users")
+            .column("id", DataType::Integer, false, true)
+            .column("name", DataType::Text, true, false)
+            .build();
+        engine.create_table(schema).unwrap();
+
+        let (epoch, entries) = engine
+            .read_wal_range_for_writer(999, 1, 64)
+            .expect("the range must be served");
+        assert_eq!(epoch, 999, "the range names the writer it is about");
+        assert!(entries.is_empty(), "the node holds nothing of that writer");
+
+        engine.close_engine().unwrap();
+    }
+
+    /// The node says which writers it holds.
+    ///
+    /// A node that relays another writer's entries holds that writer as
+    /// well as its own, and a peer that has to ask it for the other writer's
+    /// entries needs to know that it is there.
+    ///
+    /// See RFC-0978 §The requirements, R14 and R17.
+    #[test]
+    fn the_node_says_which_writers_it_holds() {
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let db_path = tmp.path().join("held_writers.db");
+        let config =
+            crate::storage::config::Config::with_path(db_path.to_string_lossy().into_owned());
+        let engine = MVCCEngine::new(config);
+        engine.open_engine().unwrap();
+        let schema = SchemaBuilder::new("users")
+            .column("id", DataType::Integer, false, true)
+            .column("name", DataType::Text, true, false)
+            .build();
+        engine.create_table(schema).unwrap();
+
+        // The relay applies an entry of writer 7.
+        let entry = keyed_insert_entry(7, 1, 1);
+        engine
+            .apply_wal_entry_relay(&entry.encode())
+            .expect("the relayed entry must be applied");
+
+        let held = engine.held_writers();
+        let epochs: Vec<u64> = held.iter().map(|(epoch, _)| *epoch).collect();
+        assert!(
+            epochs.contains(&7),
+            "the relay holds the writer it relayed: {epochs:?}"
         );
 
         engine.close_engine().unwrap();

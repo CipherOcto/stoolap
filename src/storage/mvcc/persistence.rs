@@ -625,6 +625,23 @@ impl PersistenceManager {
         wal.read_entries_with_gaps(from_lsn, to_lsn)
     }
 
+    /// Read the entries of **one writer**, in that writer's number space.
+    ///
+    /// See RFC-0978 §The requirements, R14.
+    pub fn read_entries_for_writer(
+        &self,
+        writer_epoch: u64,
+        from_writer_lsn: u64,
+        to_writer_lsn: u64,
+    ) -> Result<(
+        Vec<super::wal_manager::WALEntry>,
+        Vec<super::wal_manager::LogGap>,
+    )> {
+        let wal = self.wal.as_ref().ok_or(Error::WalNotInitialized)?;
+
+        wal.read_entries_for_writer(writer_epoch, from_writer_lsn, to_writer_lsn)
+    }
+
     /// Create a checkpoint and return the LSN at the checkpoint point
     ///
     /// Returns the LSN that represents the checkpoint point. All data up to
@@ -652,6 +669,14 @@ impl PersistenceManager {
     /// Get the persistence path
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// This node's own writer epoch.
+    ///
+    /// Zero means "this entry carries no writer key", and zero is never
+    /// handed out, so zero means "no writer" here too.
+    pub fn writer_epoch(&self) -> Option<u64> {
+        self.wal.as_ref().map(|w| w.writer_epoch())
     }
 
     /// Get the current WAL LSN

@@ -145,7 +145,7 @@ fn l2_t1_wal_roundtrip_via_adapter() {
 
     // Read WAL range [1, current]
     let served = writer_adapter
-        .read_wal_range(1, current)
+        .read_wal_range(0, 1, current)
         .expect("read_wal_range");
     assert!(
         !served.entries.is_empty(),
@@ -422,7 +422,7 @@ fn l2_t10_two_instance_write_then_read() {
     let (reader_engine, _tmp_r, _) = make_persistent_engine("reader_2");
     let (reader_adapter, _, _) = make_adapter(reader_engine);
     let served = writer_adapter
-        .read_wal_range(1, current)
+        .read_wal_range(0, 1, current)
         .expect("read_wal_range");
     for entry in &served.entries {
         reader_adapter
@@ -464,7 +464,7 @@ fn l2_t11_three_instance_writer_two_readers() {
     let (reader2_adapter, _, _) = make_adapter(reader2_engine);
 
     let served = writer_adapter
-        .read_wal_range(1, current)
+        .read_wal_range(0, 1, current)
         .expect("read_wal_range");
     for entry in &served.entries {
         reader1_adapter
@@ -587,4 +587,61 @@ fn l2_t12_the_same_entry_twice_is_a_replay_not_an_equivocation() {
     adapter
         .apply_wal_entry(&entry)
         .expect("a replay must not be an error");
+}
+
+// ── L2-T13: the relay serves the writer it is asked for ──
+
+#[test]
+fn l2_t13_the_relay_serves_the_writer_it_is_asked_for() {
+    // A node that holds another writer's entries serves them under **that**
+    // writer's epoch, in that writer's number space. The relay's own log is
+    // in the relay's own number space, so a request for a writer's range
+    // cannot be answered by reading the local range.
+    //
+    // See RFC-0978 §The requirements, R14.
+    let (engine, _tmp, _) = make_persistent_engine("relay_serving_writer");
+    let engine = Arc::new(engine);
+    let executor = Executor::new(Arc::clone(&engine));
+    executor
+        .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, val TEXT)")
+        .expect("CREATE TABLE");
+    drop(executor);
+
+    let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+
+    // The relay applies an entry of writer 7.
+    adapter
+        .apply_wal_entry(&seal(&replicated_insert(1, "one", 7, 1)))
+        .expect("the relayed entry must be applied");
+
+    // The peer asks for writer 7's entries. The relay serves them, and the
+    // range names the writer they belong to.
+    let served = adapter
+        .read_wal_range(7, 1, 64)
+        .expect("the writer's range must be served");
+    assert_eq!(served.writer_epoch, 7, "the range names the writer");
+    assert!(
+        !served.entries.is_empty(),
+        "the relay holds the writer's entries and serves them"
+    );
+
+    // A writer the relay does not hold is answered with an empty range that
+    // names it: the peer is told which writer it is about and that there is
+    // nothing of it.
+    let empty = adapter
+        .read_wal_range(999, 1, 64)
+        .expect("the range must be served");
+    assert_eq!(empty.writer_epoch, 999);
+    assert!(
+        empty.entries.is_empty(),
+        "the relay holds nothing of that writer"
+    );
+
+    // And the relay says which writers it holds, so that a peer knows it can
+    // ask it for writer 7's entries.
+    let held = adapter.held_writers().expect("the claim must be made");
+    assert!(
+        held.iter().any(|writer| writer.writer_epoch == 7),
+        "the relay holds the writer it relayed: {held:?}"
+    );
 }
