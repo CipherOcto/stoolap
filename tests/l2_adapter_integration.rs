@@ -316,7 +316,7 @@ fn l2_t7_error_classification_decryption_failed() {
 
     // Bad magic (all zeros ≠ WAL_ENTRY_MAGIC). The entry is authenticated,
     // so the parse of what the check covers is what fails.
-    let bad_magic = seal(&vec![0u8; 96]);
+    let bad_magic = seal(&[0u8; 96]);
     let err = adapter
         .apply_wal_entry(&bad_magic)
         .expect_err("bad magic should return Err");
@@ -348,7 +348,7 @@ fn l2_t8_error_classification_backend_not_ready_on_closed_engine() {
 
     // The entry is authenticated, so the refusal is the engine's and not the
     // check's.
-    let any_wal_bytes = seal(&vec![0u8; 96]);
+    let any_wal_bytes = seal(&[0u8; 96]);
     let err = adapter
         .apply_wal_entry(&any_wal_bytes)
         .expect_err("closed engine should return Err");
