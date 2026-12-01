@@ -2047,8 +2047,9 @@ impl WALManager {
     /// The entries of a transaction that **aborted** are not served, and
     /// their slots are not holes either: the node holds them, and the
     /// transaction will never commit, so no entry is missing from the
-    /// writer's log. A node that holds **nothing** of the writer says so by
-    /// holding nothing — it does not name a hole in a writer it never saw.
+    /// writer's log. The **tail** of the range is a hole, always: a range
+    /// the log does not reach is a gap, not a silent short read — and a node
+    /// that holds nothing of the writer says so by naming the whole range.
     ///
     /// See RFC-0978 §The requirements, R14.
     pub fn read_entries_for_writer(
@@ -2120,29 +2121,30 @@ impl WALManager {
         served.retain(|entry| !aborted_txns.contains(entry.txn_id));
         served.sort_by_key(|entry| entry.writer_lsn);
 
-        // The holes in the writer's space. A node that holds nothing of this
-        // writer names no hole: it has never seen the writer's log.
+        // The holes in the writer's space. The tail of the range is a hole
+        // too: a range the log does not reach is a **gap**, not a silent
+        // short read. A node that holds nothing of this writer names the
+        // whole range as a hole — the log does not reach there, and saying
+        // so is the honest answer.
         let mut gaps: Vec<LogGap> = Vec::new();
-        if !held.is_empty() {
-            let mut expected = from_writer_lsn;
-            for slot in held.range(from_writer_lsn..=to_writer_lsn) {
-                let slot = *slot;
-                if slot > expected {
-                    gaps.push(LogGap {
-                        from_lsn: expected,
-                        to_lsn: Some(slot - 1),
-                        reason: "the writer's entries are missing here".to_string(),
-                    });
-                }
-                expected = slot + 1;
-            }
-            if expected <= to_writer_lsn {
+        let mut expected = from_writer_lsn;
+        for slot in held.range(from_writer_lsn..=to_writer_lsn) {
+            let slot = *slot;
+            if slot > expected {
                 gaps.push(LogGap {
                     from_lsn: expected,
-                    to_lsn: Some(to_writer_lsn),
-                    reason: "the log does not reach that far".to_string(),
+                    to_lsn: Some(slot - 1),
+                    reason: "the writer's entries are missing here".to_string(),
                 });
             }
+            expected = slot + 1;
+        }
+        if expected <= to_writer_lsn {
+            gaps.push(LogGap {
+                from_lsn: expected,
+                to_lsn: Some(to_writer_lsn),
+                reason: "the log does not reach that far".to_string(),
+            });
         }
 
         Ok((served, gaps))
