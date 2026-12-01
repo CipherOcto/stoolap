@@ -57,8 +57,8 @@ use parking_lot::Mutex;
 use octo_sync::adapter::{DatabaseSyncAdapter, SnapshotSegment as AdapterSegment};
 use octo_sync::error::SyncError;
 use octo_sync::types::{
-    BatchApplyFailure, BatchApplyOutcome, Lsn, MissionId, NodeId, SegmentIndex, TableId, WalGap,
-    WalRange, WriterEpoch, WriterState,
+    BatchApplyFailure, BatchApplyOutcome, Lsn, MissionId, NodeId, SegmentIndex, ServedRange,
+    TableId, WalGap, WalRange, WriterEpoch, WriterState,
 };
 
 use crate::storage::mvcc::engine::{ApplyWalEntryError, MVCCEngine};
@@ -430,14 +430,14 @@ fn find_table_name_by_id(
 }
 
 impl DatabaseSyncAdapter for StoolapAdapter {
-    fn read_wal_range(&self, from_lsn: Lsn, to_lsn: Lsn) -> Result<Vec<Vec<u8>>, SyncError> {
+    fn read_wal_range(&self, from_lsn: Lsn, to_lsn: Lsn) -> Result<ServedRange, SyncError> {
         if from_lsn > to_lsn {
             return Err(SyncError::InvalidLsnRange {
                 from: from_lsn,
                 to: to_lsn,
             });
         }
-        let entries = self
+        let (writer_epoch, entries) = self
             .engine
             .lock()
             .read_wal_range(from_lsn, to_lsn)
@@ -447,7 +447,10 @@ impl DatabaseSyncAdapter for StoolapAdapter {
         // is the entry the writer served.
         //
         // See RFC-0978 §The requirements, R15.
-        Ok(entries.iter().map(|entry| self.seal_entry(entry)).collect())
+        Ok(ServedRange {
+            writer_epoch,
+            entries: entries.iter().map(|entry| self.seal_entry(entry)).collect(),
+        })
     }
 
     fn read_wal_range_with_gaps(&self, from_lsn: Lsn, to_lsn: Lsn) -> Result<WalRange, SyncError> {
@@ -457,7 +460,7 @@ impl DatabaseSyncAdapter for StoolapAdapter {
                 to: to_lsn,
             });
         }
-        let (entries, gaps) = self
+        let (writer_epoch, entries, gaps) = self
             .engine
             .lock()
             .read_wal_range_with_gaps(from_lsn, to_lsn)
@@ -465,6 +468,10 @@ impl DatabaseSyncAdapter for StoolapAdapter {
                 SyncError::BackendNotReady(format!("read_wal_range_with_gaps failed: {}", e))
             })?;
         Ok(WalRange {
+            // The range names the writer its entries belong to.
+            //
+            // See RFC-0978 §The requirements, R17 and R19.
+            writer_epoch,
             // The entries carry the integrity check, as they do on the
             // serving path without gaps.
             //
@@ -991,8 +998,8 @@ mod tests {
     fn read_wal_range_empty_when_no_persistence() {
         let engine = Arc::new(MVCCEngine::in_memory());
         let adapter = StoolapAdapter::new(Arc::clone(&engine), mission_id(), node_id());
-        let entries = adapter.read_wal_range(0, 100).unwrap();
-        assert!(entries.is_empty());
+        let served = adapter.read_wal_range(0, 100).unwrap();
+        assert!(served.entries.is_empty());
     }
 
     #[test]
@@ -1430,7 +1437,7 @@ mod tests {
         use crate::storage::mvcc::wal_manager::{WALEntry, WALOperationType, WAL_HEADER_SIZE};
         let served = adapter.read_wal_range(1, 64).unwrap();
         let mut insert = None;
-        for entry in &served {
+        for entry in &served.entries {
             let body = crate::storage::mvcc::wal_manager::verify_entry_mac(&test_key(), entry)
                 .expect("every served entry must verify under the key");
             assert_eq!(

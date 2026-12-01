@@ -144,18 +144,18 @@ fn l2_t1_wal_roundtrip_via_adapter() {
     );
 
     // Read WAL range [1, current]
-    let entries = writer_adapter
+    let served = writer_adapter
         .read_wal_range(1, current)
         .expect("read_wal_range");
     assert!(
-        !entries.is_empty(),
+        !served.entries.is_empty(),
         "read_wal_range should return at least one entry"
     );
 
     // Reader: fresh engine, apply the entries.
     let (reader_engine, _, _) = make_persistent_engine("reader");
     let (reader_adapter, _, _) = make_adapter(reader_engine);
-    for entry in &entries {
+    for entry in &served.entries {
         reader_adapter
             .apply_wal_entry(entry)
             .expect("apply_wal_entry should succeed for valid WAL bytes");
@@ -421,10 +421,10 @@ fn l2_t10_two_instance_write_then_read() {
     // Reader: separate engine, apply the WAL entries.
     let (reader_engine, _tmp_r, _) = make_persistent_engine("reader_2");
     let (reader_adapter, _, _) = make_adapter(reader_engine);
-    let entries = writer_adapter
+    let served = writer_adapter
         .read_wal_range(1, current)
         .expect("read_wal_range");
-    for entry in &entries {
+    for entry in &served.entries {
         reader_adapter
             .apply_wal_entry(entry)
             .expect("apply_wal_entry should succeed");
@@ -463,10 +463,10 @@ fn l2_t11_three_instance_writer_two_readers() {
     let (reader2_engine, _tmp_r2, _) = make_persistent_engine("reader_2_3");
     let (reader2_adapter, _, _) = make_adapter(reader2_engine);
 
-    let entries = writer_adapter
+    let served = writer_adapter
         .read_wal_range(1, current)
         .expect("read_wal_range");
-    for entry in &entries {
+    for entry in &served.entries {
         reader1_adapter
             .apply_wal_entry(entry)
             .expect("reader1 apply_wal_entry");

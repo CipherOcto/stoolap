@@ -4910,7 +4910,20 @@ impl MVCCEngine {
     /// Uses `PersistenceManager::replay_two_phase` internally (the recovery
     /// path is idempotent so re-applying already-applied entries is a no-op
     /// via the entry.lsn() check in the recovery code).
-    pub fn read_wal_range(&self, from_lsn: u64, to_lsn: u64) -> Result<Vec<Vec<u8>>> {
+    /// Read the WAL entries the writer can serve for a range, and the writer
+    /// epoch they belong to.
+    ///
+    /// The epoch is the number space the entries live in, and the serving
+    /// side names it so that the reading side knows which writer's entries it
+    /// is holding without parsing them.
+    ///
+    /// A range that spans **two** writers has no single epoch, and it is
+    /// **refused** rather than served under one of the two: a range that
+    /// says "writer E" and carries another writer's entries says something
+    /// false about what it holds.
+    ///
+    /// See RFC-0978 §The requirements, R17 and R19.
+    pub fn read_wal_range(&self, from_lsn: u64, to_lsn: u64) -> Result<(u64, Vec<Vec<u8>>)> {
         if from_lsn > to_lsn {
             return Err(Error::internal(format!(
                 "read_wal_range: from ({}) > to ({})",
@@ -4919,19 +4932,30 @@ impl MVCCEngine {
         }
         let pm = match self.persistence.as_ref().as_ref() {
             Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok(Vec::new()), // No persistence, no WAL
+            _ => return Ok((0, Vec::new())), // No persistence, no WAL
         };
         let mut entries: Vec<Vec<u8>> = Vec::new();
+        let mut writer_epoch: Option<u64> = None;
         pm.replay_two_phase(
             from_lsn,
             |entry: crate::storage::mvcc::wal_manager::WALEntry| {
                 if entry.lsn <= to_lsn {
+                    match writer_epoch {
+                        None => writer_epoch = Some(entry.writer_epoch),
+                        Some(epoch) if epoch == entry.writer_epoch => {}
+                        Some(epoch) => {
+                            return Err(Error::internal(format!(
+                                "the range spans two writers: {epoch} and {}",
+                                entry.writer_epoch
+                            )));
+                        }
+                    }
                     entries.push(entry.encode());
                 }
                 Ok(())
             },
         )?;
-        Ok(entries)
+        Ok((writer_epoch.unwrap_or(0), entries))
     }
 
     /// Read the WAL entries the writer can serve for a range, and the holes
@@ -4952,7 +4976,7 @@ impl MVCCEngine {
         &self,
         from_lsn: u64,
         to_lsn: u64,
-    ) -> Result<(Vec<Vec<u8>>, Vec<LogGap>)> {
+    ) -> Result<(u64, Vec<Vec<u8>>, Vec<LogGap>)> {
         if from_lsn > to_lsn {
             return Err(Error::internal(format!(
                 "read_wal_range_with_gaps: from ({}) > to ({})",
@@ -4961,11 +4985,28 @@ impl MVCCEngine {
         }
         let pm = match self.persistence.as_ref().as_ref() {
             Some(pm) if pm.is_enabled() => pm,
-            _ => return Ok((Vec::new(), Vec::new())),
+            _ => return Ok((0, Vec::new(), Vec::new())),
         };
         let (entries, gaps) = pm.read_entries_with_gaps(from_lsn, to_lsn)?;
+        // The epoch is the number space the entries live in, and a range
+        // that spans two writers has no single one.
+        //
+        // See RFC-0978 §The requirements, R17 and R19.
+        let mut writer_epoch: Option<u64> = None;
+        for entry in &entries {
+            match writer_epoch {
+                None => writer_epoch = Some(entry.writer_epoch),
+                Some(epoch) if epoch == entry.writer_epoch => {}
+                Some(epoch) => {
+                    return Err(Error::internal(format!(
+                        "the range spans two writers: {epoch} and {}",
+                        entry.writer_epoch
+                    )));
+                }
+            }
+        }
         let encoded = entries.into_iter().map(|entry| entry.encode()).collect();
-        Ok((encoded, gaps))
+        Ok((writer_epoch.unwrap_or(0), encoded, gaps))
     }
 
     /// Install a snapshot set into this live reader.
@@ -7969,6 +8010,87 @@ mod tests {
             }
             other => panic!("expected a regression, got {other:?}"),
         }
+
+        engine.close_engine().unwrap();
+    }
+
+    /// The served range names the writer it belongs to.
+    ///
+    /// The reading side does not parse the entries — the substrate does
+    /// that, and it is where the entry's format is known — so without the
+    /// epoch beside them the reading side would hold entries whose number
+    /// space it cannot name, and could not say which writer's cut it holds.
+    ///
+    /// See RFC-0978 §The requirements, R17 and R19.
+    #[test]
+    fn a_served_range_names_the_writer_it_belongs_to() {
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let db_path = tmp.path().join("served_epoch.db");
+        let config =
+            crate::storage::config::Config::with_path(db_path.to_string_lossy().into_owned());
+        let engine = MVCCEngine::new(config);
+        engine.open_engine().unwrap();
+        let schema = SchemaBuilder::new("users")
+            .column("id", DataType::Integer, false, true)
+            .column("name", DataType::Text, true, false)
+            .build();
+        engine.create_table(schema).unwrap();
+
+        let (writer_epoch, entries) = engine
+            .read_wal_range(1, 64)
+            .expect("the range must be served");
+        assert!(!entries.is_empty(), "the engine wrote the schema");
+        assert_ne!(
+            writer_epoch, 0,
+            "a served range names the writer it belongs to"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A range that spans two writers is refused.
+    ///
+    /// The engine's own entries and a relayed writer's entries live in two
+    /// number spaces, and a range that says "writer E" and carries another
+    /// writer's entries says something false about what it holds. So the
+    /// range is refused rather than served under one of the two.
+    ///
+    /// See RFC-0978 §The requirements, R17 and R19.
+    #[test]
+    fn a_range_that_spans_two_writers_is_refused() {
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let db_path = tmp.path().join("two_writers.db");
+        let config =
+            crate::storage::config::Config::with_path(db_path.to_string_lossy().into_owned());
+        let engine = MVCCEngine::new(config);
+        engine.open_engine().unwrap();
+        let schema = SchemaBuilder::new("users")
+            .column("id", DataType::Integer, false, true)
+            .column("name", DataType::Text, true, false)
+            .build();
+        engine.create_table(schema).unwrap();
+
+        // A relayed entry, in the writer's own number space: the relay keeps
+        // the key it was given. Its commit marker comes with it — an
+        // uncommitted transaction is not replayed, and so is not served.
+        let entry = keyed_insert_entry(7, 1, 1);
+        engine
+            .apply_wal_entry_relay(&entry.encode())
+            .expect("the relayed entry must be applied");
+        let mut commit = WALEntry::commit(1);
+        commit.writer_epoch = 7;
+        commit.writer_lsn = 2;
+        engine
+            .apply_wal_entry_relay(&commit.encode())
+            .expect("the relayed commit must be applied");
+
+        let err = engine
+            .read_wal_range(1, 64)
+            .expect_err("a range that spans two writers must be refused");
+        assert!(
+            err.to_string().contains("two writers"),
+            "the refusal must name the fault: {err}"
+        );
 
         engine.close_engine().unwrap();
     }
