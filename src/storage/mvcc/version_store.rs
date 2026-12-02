@@ -325,8 +325,21 @@ fn encode_key(key_values: &[Value]) -> crate::core::Result<Vec<u8>> {
 /// See RFC-0978 §The requirements, R1.
 #[derive(Default)]
 struct KeyIndex {
-    /// The key, and the row that holds it.
+    /// The key, and the **live** row that holds it.
     by_key: FxHashMap<Vec<u8>, i64>,
+    /// The key, and the **deleted** row that held it.
+    ///
+    /// A tombstone keeps its key in the index, because a tombstone is a
+    /// fact about the **key**: the reader wrote that row and then deleted
+    /// it, and a peer's write under that key would take the reader's own
+    /// delete back. The index forgets the key when the row is forgotten,
+    /// and not before.
+    ///
+    /// A live row always wins over a tombstone that carries the same key:
+    /// the lookup answers with the row that is there.
+    ///
+    /// See RFC-0978 §The requirements, R1 and R22.
+    by_tombstone: FxHashMap<Vec<u8>, i64>,
     /// The row, and the key it holds.
     by_row: FxHashMap<i64, Vec<u8>>,
 }
@@ -336,26 +349,56 @@ impl KeyIndex {
     ///
     /// The row's **old** key goes first: a row whose key changed holds one
     /// key and not two, and the old one must not keep pointing at it.
-    fn insert(&mut self, row_id: i64, key: Vec<u8>) {
+    fn insert(&mut self, row_id: i64, key: Vec<u8>, deleted: bool) {
         if let Some(old) = self.by_row.insert(row_id, key.clone()) {
             if old != key {
-                self.by_key.remove(&old);
+                self.forget_key(&old, row_id);
             }
         }
-        self.by_key.insert(key, row_id);
+        if deleted {
+            // The row is a tombstone: the key leaves the live map and joins
+            // the tombstone map, so that a write under that key finds the
+            // tombstone and not nothing.
+            if self.by_key.get(&key) == Some(&row_id) {
+                self.by_key.remove(&key);
+            }
+            self.by_tombstone.insert(key, row_id);
+        } else {
+            // The row is live: the key leaves the tombstone map and joins
+            // the live one, and the live row is the answer for that key.
+            if self.by_tombstone.get(&key) == Some(&row_id) {
+                self.by_tombstone.remove(&key);
+            }
+            self.by_key.insert(key, row_id);
+        }
+    }
+
+    /// Forget a key, if the row that held it is the row that is going.
+    fn forget_key(&mut self, key: &[u8], row_id: i64) {
+        if self.by_key.get(key) == Some(&row_id) {
+            self.by_key.remove(key);
+        }
+        if self.by_tombstone.get(key) == Some(&row_id) {
+            self.by_tombstone.remove(key);
+        }
     }
 
     /// Record that a row holds no key: the row is gone, or its key is not
     /// one the index can name.
     fn remove(&mut self, row_id: i64) {
         if let Some(old) = self.by_row.remove(&row_id) {
-            self.by_key.remove(&old);
+            self.forget_key(&old, row_id);
         }
     }
 
     /// The row that holds a key.
     fn row_at(&self, key: &[u8]) -> Option<i64> {
-        self.by_key.get(key).copied()
+        // A live row is the answer; a tombstone that carries the key is the
+        // answer only when no live row holds it.
+        self.by_key
+            .get(key)
+            .copied()
+            .or_else(|| self.by_tombstone.get(key).copied())
     }
 }
 
@@ -913,10 +956,15 @@ impl VersionStore {
     /// lock order stays one way: the versions lock, then the key index.
     ///
     /// See RFC-0978 §The requirements, R1.
+    /// The key a row holds, encoded.
+    ///
+    /// A **deleted** row keeps its key: the tombstone is a fact about the
+    /// key, and a peer's write under that key would take the reader's own
+    /// delete back. The index is told that the row is deleted, so that the
+    /// lookup answers with the tombstone when no live row holds the key.
+    ///
+    /// See RFC-0978 §The requirements, R1 and R22.
     fn encoded_key_of(&self, version: &RowVersion) -> Option<Vec<u8>> {
-        if version.is_deleted() {
-            return None;
-        }
         let schema = self.schema.read();
         let values = key_values_of(&schema, &version.data)?;
         encode_key(&values).ok()
@@ -928,11 +976,22 @@ impl VersionStore {
     /// no key, and the index forgets it.
     ///
     /// See RFC-0978 §The requirements, R1.
-    fn set_indexed_key(&self, row_id: i64, key: Option<Vec<u8>>) {
+    fn set_indexed_key(&self, row_id: i64, key: Option<Vec<u8>>, deleted: bool) {
         let mut index = self.key_index.write();
         match key {
-            Some(key) => index.insert(row_id, key),
-            None => index.remove(row_id),
+            Some(key) => index.insert(row_id, key, deleted),
+            None => {
+                if deleted {
+                    // A delete that carries no data of its own keeps the key
+                    // the row held: the tombstone is a fact about the key,
+                    // and the key is the one the row had.
+                    if let Some(old) = index.by_row.get(&row_id).cloned() {
+                        index.insert(row_id, old, true);
+                        return;
+                    }
+                }
+                index.remove(row_id)
+            }
         }
     }
 
@@ -1001,25 +1060,44 @@ impl VersionStore {
     pub fn rebuild_key_index(&self) {
         // The rows are read first and the index is written after: the lock
         // order stays one way, versions before the key index.
-        let rows: Vec<(i64, RowVersion)> = {
+        let rows: Vec<(i64, RowVersion, Option<RowVersion>)> = {
             let versions = self.versions.read();
             versions
                 .iter()
-                .map(|(row_id, chain)| (*row_id, chain.version.clone()))
+                .map(|(row_id, chain)| {
+                    (
+                        *row_id,
+                        chain.version.clone(),
+                        chain.prev.as_ref().map(|entry| entry.version.clone()),
+                    )
+                })
                 .collect()
         };
 
-        let keys: Vec<(i64, Option<Vec<u8>>)> = rows
+        let keys: Vec<Option<Vec<u8>>> = rows
             .iter()
-            .map(|(row_id, version)| (*row_id, self.encoded_key_of(version)))
+            .map(|(_, version, _)| self.encoded_key_of(version))
             .collect();
 
         let mut index = self.key_index.write();
         *index = KeyIndex::default();
-        for (row_id, key) in keys {
+        for ((row_id, version, previous), key) in rows.iter().zip(keys.iter()) {
             match key {
-                Some(key) => index.insert(row_id, key),
-                None => index.remove(row_id),
+                Some(key) => index.insert(*row_id, key.clone(), version.is_deleted()),
+                None => {
+                    if version.is_deleted() {
+                        // A tombstone with no data of its own keeps the key
+                        // it had, and the key it had is the one the row's
+                        // previous version held.
+                        if let Some(previous) = previous {
+                            if let Some(key) = self.encoded_key_of(previous) {
+                                index.insert(*row_id, key, true);
+                                continue;
+                            }
+                        }
+                    }
+                    index.remove(*row_id)
+                }
             }
         }
     }
@@ -1084,6 +1162,11 @@ impl VersionStore {
         //
         // See RFC-0978 §The requirements, R1.
         let key = self.encoded_key_of(&version);
+        // A tombstone keeps its key: the delete is a fact about the key, and
+        // not only about the number.
+        //
+        // See RFC-0978 §The requirements, R1 and R22.
+        let deleted = version.deleted_at_txn_id != 0;
 
         // Use write lock for the entire operation (MVCC single-writer semantics)
         let mut versions = self.versions.write();
@@ -1221,7 +1304,7 @@ impl VersionStore {
         // The row's key is recorded in the key index.
         //
         // See RFC-0978 §The requirements, R1.
-        self.set_indexed_key(row_id, key);
+        self.set_indexed_key(row_id, key, deleted);
     }
 
     /// Adds multiple versions in batch - used by commit
@@ -1239,9 +1322,15 @@ impl VersionStore {
         // The rows' keys, read before the versions lock is taken.
         //
         // See RFC-0978 §The requirements, R1.
-        let keys: Vec<(i64, Option<Vec<u8>>)> = batch
+        let keys: Vec<(i64, Option<Vec<u8>>, bool)> = batch
             .iter()
-            .map(|(row_id, version)| (*row_id, self.encoded_key_of(version)))
+            .map(|(row_id, version)| {
+                (
+                    *row_id,
+                    self.encoded_key_of(version),
+                    version.deleted_at_txn_id != 0,
+                )
+            })
             .collect();
 
         // Use write lock for the entire batch operation (MVCC single-writer semantics)
@@ -1395,8 +1484,8 @@ impl VersionStore {
         //
         // See RFC-0978 §The requirements, R1.
         drop(versions);
-        for (row_id, key) in keys {
-            self.set_indexed_key(row_id, key);
+        for (row_id, key, deleted) in keys {
+            self.set_indexed_key(row_id, key, deleted);
         }
     }
 
@@ -1415,6 +1504,11 @@ impl VersionStore {
         //
         // See RFC-0978 §The requirements, R1.
         let key = self.encoded_key_of(&version);
+        // A tombstone keeps its key: the delete is a fact about the key, and
+        // not only about the number.
+        //
+        // See RFC-0978 §The requirements, R1 and R22.
+        let deleted = version.deleted_at_txn_id != 0;
 
         let mut versions = self.versions.write();
 
@@ -1540,7 +1634,7 @@ impl VersionStore {
         // The row's key is recorded in the key index.
         //
         // See RFC-0978 §The requirements, R1.
-        self.set_indexed_key(row_id, key);
+        self.set_indexed_key(row_id, key, deleted);
     }
 
     /// Quick check if a row might exist
@@ -9733,16 +9827,22 @@ mod tests {
         assert_eq!(store.row_at_key(&[Value::text("b")]), Some(2));
         assert_eq!(store.row_at_key(&[Value::text("c")]), Some(3));
 
-        // A row that is deleted holds no key: the row is gone.
+        // A row that is deleted **keeps** its key: the tombstone is a fact
+        // about the key, and a peer's write under that key would take the
+        // reader's own delete back. The key names the tombstone, and the
+        // apply asks the tombstone's origin before it acts.
+        //
+        // See RFC-0978 §The requirements, R1 and R22.
         store.add_version_single(
             2,
             RowVersion::new_deleted(3, Row::from(vec![Value::text("b"), Value::from(2)])),
         );
         assert_eq!(
             store.row_at_key(&[Value::text("b")]),
-            None,
-            "a deleted row holds no key"
+            Some(2),
+            "a deleted row keeps its key"
         );
+        assert!(store.is_deleted(2), "and the row it names is the tombstone");
     }
 
     #[test]

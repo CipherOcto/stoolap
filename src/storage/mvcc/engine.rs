@@ -1760,8 +1760,13 @@ impl MVCCEngine {
                             // writer's order, and the origin says whose write
                             // it was.
                             //
-                            // See RFC-0978 §The requirements, R12.
-                            if store.holds_reader_written_row(target_row_id) {
+                            // A row the reader wrote and then deleted counts
+                            // here: the tombstone is the reader's own fact
+                            // about that number, and a peer's delete would
+                            // replace it with the peer's own.
+                            //
+                            // See RFC-0978 §The requirements, R12 and R22.
+                            if store.holds_reader_own_row(target_row_id) {
                                 return Err(Error::WalEntryDestructiveRefused {
                                     table: table_name,
                                     operation: "Delete".to_string(),
@@ -8762,6 +8767,54 @@ mod tests {
             "the row the reader wrote must still be there"
         );
         assert_eq!(store.row_origin(1), Some(RowOrigin::Local));
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A peer's row may not take back a key the reader deleted.
+    ///
+    /// The reader wrote a row, deleted it, and the tombstone is the reader's
+    /// own fact about that key. A peer's write under that key would take the
+    /// reader's own delete back — and the tombstone keeps its **key**, not
+    /// only its number, so the refusal does not depend on the key's type.
+    ///
+    /// See RFC-0978 §The requirements, R1 and R22.
+    #[test]
+    fn a_peers_row_may_not_take_back_a_key_the_reader_deleted() {
+        let engine = engine_with_users();
+        let store = engine.get_version_store("users").unwrap();
+
+        // The reader wrote the row and then deleted it. The delete is the
+        // reader's own, and the tombstone keeps the key.
+        store.add_version(
+            1,
+            RowVersion::new(
+                1,
+                Row::from_values(vec![Value::integer(1), Value::text("mine")]),
+            ),
+        );
+        let mut deleted = RowVersion::new(
+            2,
+            Row::from_values(vec![Value::integer(1), Value::text("mine")]),
+        );
+        deleted.deleted_at_txn_id = 2;
+        store.add_version(1, deleted);
+
+        // The peer writes the same key.
+        let entry = keyed_insert_entry(7, 1, 1);
+        let err = engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect_err("a peer's row may not take back a key the reader deleted");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryKeyConflict { table, .. }) => {
+                assert_eq!(table, "users")
+            }
+            other => panic!("expected a key conflict, got {other:?}"),
+        }
+
+        // The reader's tombstone is still the reader's tombstone.
+        assert_eq!(store.row_origin(1), Some(RowOrigin::Local));
+        assert!(store.is_deleted(1), "the row is still deleted");
 
         engine.close_engine().unwrap();
     }

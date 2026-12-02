@@ -1490,7 +1490,20 @@ impl WALManager {
         // This node's writer epoch, stable across restarts.
         let writer_epoch = Self::load_or_create_epoch(&path)?;
 
-        let own_writer_lsn = Self::recover_own_writer_lsn(&path, writer_epoch);
+        // This node's own position in its own number space.
+        //
+        // The log is the record of it, and the sidecar file beside the log
+        // carries it across the one event the log cannot survive: a
+        // checkpoint truncates the log, and a position that is only in the
+        // log is gone with it. A writer that then re-used a position it had
+        // already used would say two different things about one place in
+        // its own log, and a peer that held the first would read the second
+        // as an equivocation and refuse it.
+        //
+        // So the position is the **larger** of the two: what the log says
+        // and what the sidecar says.
+        let own_writer_lsn =
+            Self::recover_own_writer_lsn(&path, writer_epoch).max(Self::read_own_writer_lsn(&path));
 
         Ok(Self {
             path,
@@ -1579,6 +1592,46 @@ impl WALManager {
         fs::write(&epoch_path, epoch.to_le_bytes())
             .map_err(|e| Error::internal(format!("failed to write the writer epoch: {}", e)))?;
         Ok(epoch)
+    }
+
+    /// This node's own position in its own number space, read from the
+    /// sidecar file beside the log.
+    ///
+    /// The sidecar is written when the log is truncated: a checkpoint takes
+    /// the early entries away, and a position that only the log knew is
+    /// gone with them. A writer that re-used a position it had already used
+    /// would say two different things about one place in its own log, and a
+    /// peer that holds the first would read the second as an equivocation
+    /// and refuse it.
+    ///
+    /// See RFC-0978 §The requirements, R14 and R20.
+    fn read_own_writer_lsn(path: &Path) -> u64 {
+        let lsn_path = path.join("writer-lsn");
+        match fs::read(&lsn_path) {
+            Ok(bytes) if bytes.len() >= 8 => {
+                let mut buf = [0u8; 8];
+                buf.copy_from_slice(&bytes[..8]);
+                u64::from_le_bytes(buf)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Write this node's own position beside the log.
+    ///
+    /// The write is a **sidecar**: a small file next to the log, holding the
+    /// one number the log cannot be trusted to keep across a truncation.
+    ///
+    /// See RFC-0978 §The requirements, R14 and R20.
+    fn write_own_writer_lsn(path: &Path, lsn: u64) {
+        let lsn_path = path.join("writer-lsn");
+        if let Err(e) = fs::write(&lsn_path, lsn.to_le_bytes()) {
+            tracing::warn!(
+                error = %e,
+                "the writer's position could not be written beside the log; a truncation \
+                 would lose it"
+            );
+        }
     }
 
     /// This node's writer epoch.
@@ -2869,6 +2922,17 @@ impl WALManager {
         // Clean up old rotated WAL files covered by the snapshot.
         // This runs before the early-return check because even if the current WAL file
         // doesn't need truncation, previously-rotated files may be fully covered.
+        //
+        // The writer's own position is written beside the log **first**:
+        // the truncation is the one event that takes the early entries
+        // away, and a position that only the log knew would be gone with
+        // them. A writer that re-used a position it had already used would
+        // say two different things about one place in its own log, and a
+        // peer that holds the first would read the second as an
+        // equivocation and refuse it.
+        //
+        // See RFC-0978 §The requirements, R14 and R20.
+        Self::write_own_writer_lsn(&self.path, self.own_writer_lsn());
         Self::cleanup_old_wal_files(&self.path, &current_wal_name, up_to_lsn);
 
         // Extract LSN from current WAL filename to check if truncation is needed
