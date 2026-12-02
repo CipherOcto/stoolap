@@ -1238,6 +1238,30 @@ impl MVCCEngine {
                 // Deserialize index metadata
                 // Use skip_population=true for deferred single-pass population
                 if let Ok(index_meta) = IndexMetadata::deserialize(&entry.data) {
+                    // The index's **name** becomes a path component - the
+                    // graph file is named after it - and the name arrives
+                    // from the peer. So it is held to the same rule the
+                    // table's name is held to: a name that is not an
+                    // identifier is refused here, before it is used.
+                    //
+                    // See RFC-0978 §The requirements, R21.
+                    if let Some(reason) = crate::core::identifier_rejection(&index_meta.name) {
+                        if mode == ApplyMode::Replicated {
+                            return Err(Error::WalEntrySchemaDrift {
+                                table: entry.table_name.clone(),
+                                detail: format!(
+                                    "the index's name is not an identifier and may not be a path \
+                                     component: {reason}"
+                                ),
+                            });
+                        }
+                        tracing::warn!(
+                            index = %index_meta.name,
+                            reason = %reason,
+                            "recovery: skipping an index whose name is not an identifier"
+                        );
+                        return Ok(());
+                    }
                     let table_name = entry.table_name.to_lowercase();
                     if let Ok(store) = self.get_version_store(&table_name) {
                         // For HNSW indexes, try loading saved graph from snapshot dir.
@@ -9230,6 +9254,58 @@ mod tests {
         }
 
         engine.close_engine().unwrap();
+    }
+
+    /// A compressed entry's size prefix does not drive the reader's memory.
+    ///
+    /// The prefix is the sender's, and the decompressor reserves against
+    /// it: a prefix of four gigabytes would make the reader reserve four
+    /// gigabytes for one entry, before a byte has been decompressed or
+    /// checked. A peer that holds the transport's session key can write
+    /// one.
+    ///
+    /// See RFC-0978 §The requirements, R15 and R21.
+    #[test]
+    fn a_compressed_entry_that_declares_a_huge_size_is_refused() {
+        use crate::storage::mvcc::wal_manager::{
+            WALEntry, WAL_ENTRY_MAGIC, WAL_FORMAT_VERSION, WAL_HEADER_SIZE,
+        };
+
+        // A header with the COMPRESSED flag set, and a payload whose size
+        // prefix says four gigabytes.
+        let mut header = vec![0u8; WAL_HEADER_SIZE as usize];
+        header[0..4].copy_from_slice(&WAL_ENTRY_MAGIC.to_le_bytes());
+        header[4] = WAL_FORMAT_VERSION;
+        header[5] = 1u8; // the COMPRESSED flag
+        header[6..8].copy_from_slice(&WAL_HEADER_SIZE.to_le_bytes());
+
+        // The payload: the entry's own fields, and a compressed body whose
+        // size prefix says four gigabytes.
+        let mut body = Vec::new();
+        body.extend_from_slice(&u32::MAX.to_le_bytes());
+        body.extend_from_slice(&[0u8; 16]);
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1i64.to_le_bytes()); // the transaction
+        payload.extend_from_slice(&0u16.to_le_bytes()); // the table's name
+        payload.extend_from_slice(&1i64.to_le_bytes()); // the row
+        payload.push(1u8); // the operation
+        payload.extend_from_slice(&0i64.to_le_bytes()); // the timestamp
+        payload.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&body);
+        let crc = crc32fast::hash(&{
+            let mut buf = header.clone();
+            buf.extend_from_slice(&payload);
+            buf
+        });
+        payload.extend_from_slice(&crc.to_le_bytes());
+
+        let err = WALEntry::decode(&header, &payload)
+            .expect_err("a prefix of four gigabytes must be refused");
+        assert!(
+            !err.to_string().is_empty(),
+            "the refusal must say something"
+        );
     }
 
     /// A local commit may not replace a row a **peer** wrote.

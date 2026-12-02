@@ -35,6 +35,16 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+/// The most holes a run may name at once.
+///
+/// The gap between a key that arrived below the run's opening and the
+/// opening itself is bounded by the peer, so the naming of it is bounded
+/// too. A gap that is too wide to name is not named: the run does not
+/// move, and the key is refused like any other key at or below the
+/// watermark.
+///
+/// See RFC-0978 §The requirements, R10 and R21.
+const MAX_NAMED_HOLES: u64 = 4096;
 
 /// How many applied entry digests the reader keeps per writer epoch.
 ///
@@ -295,6 +305,15 @@ impl AppliedKeys {
     pub fn observe_below_base(&mut self, epoch: u64, lsn: u64, held: bool) -> bool {
         let base = self.base.get(&epoch).copied().unwrap_or(0);
         if lsn == 0 || lsn >= base {
+            return false;
+        }
+        // The gap between the key and the run's opening is bounded by the
+        // peer: the peer chose both ends of it. So the naming of the hole
+        // is bounded, and a gap too wide to name is **not named at all** -
+        // the run does not move, and the key is refused like any other key
+        // at or below the watermark. A peer must not be able to make the
+        // reader name a million holes by choosing two numbers.
+        if base - lsn > MAX_NAMED_HOLES {
             return false;
         }
         self.base.insert(epoch, lsn);

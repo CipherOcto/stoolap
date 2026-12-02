@@ -55,6 +55,16 @@ pub const MARKER_TXN_ID: i64 = -1000;
 /// Default maximum WAL file size before rotation (64MB)
 pub const DEFAULT_WAL_MAX_SIZE: u64 = 64 * 1024 * 1024;
 
+/// The most bytes a **decompressed** entry may be.
+///
+/// The same cap the serving side writes an entry under. A compressed
+/// entry's size prefix is the sender's, and the decompressor reserves
+/// against it, so the prefix is bounded here before anything is
+/// decompressed.
+///
+/// See RFC-0978 §The requirements, R15 and R21.
+pub const MAX_DECOMPRESSED_ENTRY_BYTES: usize = 64 * 1024 * 1024;
+
 /// Default flush trigger size (32KB)
 pub const DEFAULT_WAL_FLUSH_TRIGGER: u64 = 32 * 1024;
 
@@ -800,8 +810,43 @@ impl WALEntry {
         }
         let raw_data = &data[pos..pos + data_len];
 
-        // Decompress if COMPRESSED flag is set
+        // Decompress if COMPRESSED flag is set.
+        //
+        // The **size prefix** of a compressed entry is the sender's, and it
+        // is what the decompressor reserves against: a prefix of four
+        // gigabytes would make the reader reserve four gigabytes for one
+        // entry, before a single byte has been decompressed or checked.
+        // A peer that holds the transport's session key can write one, and
+        // the key authenticates the peer without constraining its payload.
+        //
+        // So the prefix is read here, and it is bounded twice: by the cap
+        // the serving side writes, and by what the bytes that are actually
+        // present could possibly expand to.
+        //
+        // See RFC-0978 §The requirements, R15 and R21.
         let entry_data = if flags.contains(WalFlags::COMPRESSED) {
+            if raw_data.len() < 4 {
+                return Err(Error::internal(
+                    "compressed WAL entry data is shorter than its size prefix",
+                ));
+            }
+            let declared =
+                u32::from_le_bytes([raw_data[0], raw_data[1], raw_data[2], raw_data[3]]) as usize;
+            if declared > MAX_DECOMPRESSED_ENTRY_BYTES {
+                return Err(Error::internal(format!(
+                    "compressed WAL entry declares {declared} bytes, over the \
+                     {MAX_DECOMPRESSED_ENTRY_BYTES} byte cap"
+                )));
+            }
+            // LZ4's own maximum ratio is far below this one, so a payload
+            // that claims to expand further is refused rather than
+            // decompressed.
+            if declared > raw_data.len().saturating_mul(1024) {
+                return Err(Error::internal(format!(
+                    "compressed WAL entry declares {declared} bytes out of {} bytes of payload",
+                    raw_data.len()
+                )));
+            }
             lz4_flex::decompress_size_prepended(raw_data).map_err(|e| {
                 Error::internal(format!("failed to decompress WAL entry data: {}", e))
             })?
