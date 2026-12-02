@@ -29,6 +29,7 @@ use crate::common::I64Set;
 use crate::core::{DataType, Error, Result, Schema, SchemaColumn};
 use crate::storage::mvcc::persistence::{deserialize_row_version, serialize_row_version};
 use crate::storage::mvcc::version_store::RowVersion;
+use crate::storage::mvcc::wal_manager::MAX_DECOMPRESSED_ENTRY_BYTES;
 
 // ============================================================================
 // Binary Format Constants
@@ -57,6 +58,15 @@ const DEFAULT_BATCH_SIZE: usize = 1000;
 
 /// Default block size for buffered I/O
 const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
+
+/// The most bytes one snapshot row may declare.
+///
+/// The length in a snapshot is the **sender's**, and a snapshot can come
+/// from a peer. A reader that allocates what the sender says would let a
+/// peer write four gigabytes into one row's length.
+///
+/// See RFC-0978 §The requirements, R15 and R21.
+const MAX_SNAPSHOT_ROW_BYTES: usize = 64 * 1024 * 1024;
 
 /// Minimum row data size to attempt compression (bytes)
 const ROW_COMPRESSION_THRESHOLD: usize = 64;
@@ -1302,13 +1312,17 @@ impl SnapshotReader {
         let entries: Vec<(i64, u64)> = self.index.iter().map(|(&k, &v)| (k, v)).collect();
 
         for (row_id, offset) in entries {
-            match self.read_row_at_offset(offset) {
-                Ok(version) => {
-                    if !callback(row_id, version) {
-                        break;
-                    }
-                }
-                Err(_) => continue,
+            // A row that cannot be read is **not** skipped: a snapshot that
+            // cannot be read whole is a snapshot the reader does not
+            // install, because a snapshot installed without a row claims
+            // the writer's state at the cut and does not hold it.
+            //
+            // The failure is reported, not swallowed.
+            //
+            // See RFC-0978 §The requirements, R9 and R13.
+            let version = self.read_row_at_offset(offset)?;
+            if !callback(row_id, version) {
+                break;
             }
         }
 
@@ -1350,6 +1364,20 @@ impl SnapshotReader {
         let is_compressed = (length_with_flag & COMPRESSED_LENGTH_FLAG) != 0;
         let row_len = (length_with_flag & !COMPRESSED_LENGTH_FLAG) as usize;
 
+        // The length is the **sender's**, and a snapshot can come from a
+        // peer. A reader that allocates what the sender says would let a
+        // peer write four gigabytes into one row's length, and the reader
+        // would reserve four gigabytes before a byte had been read.
+        //
+        // So the length is bounded here, before the allocation.
+        //
+        // See RFC-0978 §The requirements, R15 and R21.
+        if row_len > MAX_SNAPSHOT_ROW_BYTES {
+            return Err(Error::internal(format!(
+                "snapshot row declares {row_len} bytes, over the {MAX_SNAPSHOT_ROW_BYTES} byte cap"
+            )));
+        }
+
         // Read row data
         let mut row_data = vec![0u8; row_len];
         self.file
@@ -1358,6 +1386,30 @@ impl SnapshotReader {
 
         // Decompress if needed
         let row_bytes = if is_compressed {
+            // The compressed size prefix is the sender's too, and it is
+            // bounded before anything is decompressed: by the cap, and by
+            // what the bytes that are actually present could expand to.
+            //
+            // See RFC-0978 §The requirements, R15 and R21.
+            if row_data.len() < 4 {
+                return Err(Error::internal(
+                    "compressed snapshot row is shorter than its size prefix",
+                ));
+            }
+            let declared =
+                u32::from_le_bytes([row_data[0], row_data[1], row_data[2], row_data[3]]) as usize;
+            if declared > MAX_DECOMPRESSED_ENTRY_BYTES {
+                return Err(Error::internal(format!(
+                    "compressed snapshot row declares {declared} bytes, over the \
+                     {MAX_DECOMPRESSED_ENTRY_BYTES} byte cap"
+                )));
+            }
+            if declared > row_data.len().saturating_mul(1024) {
+                return Err(Error::internal(format!(
+                    "compressed snapshot row declares {declared} bytes out of {} bytes of payload",
+                    row_data.len()
+                )));
+            }
             lz4_flex::decompress_size_prepended(&row_data)
                 .map_err(|e| Error::internal(format!("failed to decompress row data: {}", e)))?
         } else {
@@ -1987,5 +2039,67 @@ mod tests {
         let mut schema3 = create_test_schema();
         schema3.table_name = "different_table".to_string();
         assert_ne!(schema_hash(&schema1), schema_hash(&schema3));
+    }
+
+    #[test]
+    fn a_row_length_the_sender_chose_is_bounded() {
+        // The length in a snapshot is the **sender's**, and a snapshot can
+        // come from a peer. A reader that allocated what the sender said
+        // would let a peer write four gigabytes into one row's length, and
+        // the reader would reserve four gigabytes before a byte had been
+        // read.
+        //
+        // See RFC-0978 §The requirements, R15 and R21.
+        let dir = tempdir().unwrap();
+        let snapshot_path = dir.path().join("hostile_snapshot.bin");
+
+        let schema = create_test_schema();
+        {
+            let mut writer = SnapshotWriter::new(&snapshot_path).unwrap();
+            writer.write_schema(&schema).unwrap();
+            let version = RowVersion::new(
+                1,
+                Row::from_values(vec![
+                    Value::Integer(1),
+                    Value::text("row"),
+                    Value::Float(1.0),
+                ]),
+            );
+            writer.append_row(1, &version).unwrap();
+            writer.finalize().unwrap();
+        }
+
+        let mut reader = SnapshotReader::open(&snapshot_path).unwrap();
+        let offset = *reader.index.get(&1).expect("the row is in the index");
+
+        // The sender rewrites the length: four gigabytes, in a row that
+        // holds a few bytes.
+        {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .open(&snapshot_path)
+                .expect("the snapshot can be opened for writing");
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.write_all(&(0xFFFF_FFF0u32).to_le_bytes()).unwrap();
+            file.flush().unwrap();
+        }
+
+        // The row is refused, and it is refused **before** the allocation.
+        let err = reader
+            .read_row_at_offset(offset)
+            .expect_err("the row's length is over the cap");
+        assert!(
+            err.to_string().contains("cap"),
+            "the refusal must say why: {err}"
+        );
+
+        // And the reader does not install a snapshot it cannot read whole.
+        let err = reader
+            .for_each(|_row_id, _version| true)
+            .expect_err("a row that cannot be read is not skipped");
+        assert!(
+            !err.to_string().is_empty(),
+            "the refusal must say something"
+        );
     }
 }

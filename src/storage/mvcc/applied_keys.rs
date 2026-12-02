@@ -87,6 +87,20 @@ pub struct AppliedKeys {
     /// epoch. A non-empty set means the reader does **not** hold the writer's
     /// state at its watermark.
     missing: BTreeMap<u64, BTreeSet<u64>>,
+    /// The holes that are too **wide to name**, per writer epoch, as
+    /// inclusive ranges.
+    ///
+    /// A hole is a key the reader does not hold. A hole that is a few keys
+    /// wide is named key by key, and the reader can ask for those keys
+    /// again. A hole that is millions of keys wide is **not** named: it is
+    /// recorded as a range, so that a peer cannot make the reader's memory
+    /// grow with a number it chose.
+    ///
+    /// A range is still a hole: the watermark does not move over it, and a
+    /// key that arrives inside it is a key the reader was missing.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R21.
+    holes: BTreeMap<u64, Vec<(u64, u64)>>,
     /// The **cut** a snapshot installed, per writer epoch.
     ///
     /// A cut is a run's floor that does not move: the snapshot carries
@@ -151,17 +165,11 @@ impl AppliedKeys {
 
         // Was this key one of the holes? If so, the hole closes and the run
         // may extend over it.
-        let was_missing = self
-            .missing
-            .get(&epoch)
-            .map(|m| m.contains(&lsn))
-            .unwrap_or(false);
+        let was_missing = self.holds_hole(epoch, lsn);
 
         if lsn == contiguous + 1 || was_missing {
             // The hole this key filled is closed.
-            if let Some(missing) = self.missing.get_mut(&epoch) {
-                missing.remove(&lsn);
-            }
+            self.clear_hole(epoch, lsn);
             if lsn > highest {
                 self.highest.insert(epoch, lsn);
             }
@@ -171,10 +179,24 @@ impl AppliedKeys {
 
         // A jump: everything between the watermark's next and this key is
         // missing. The watermark does not move over the hole.
+        //
+        // The width of the jump is the **peer's** choice, and a peer that
+        // chose a key of two to the sixty-fourth power would make the
+        // reader name two to the sixty-fourth power keys. So the naming of
+        // the hole is bounded: a jump that is too wide to name is recorded
+        // as a **range** instead, and the range is still a hole — the
+        // watermark does not move over it, and a key that arrives inside it
+        // is a key the reader was missing.
+        //
+        // See RFC-0978 §The requirements, R10 and R21.
         let next = contiguous + 1;
-        let missing = self.missing.entry(epoch).or_default();
-        for key in next..lsn {
-            missing.insert(key);
+        if lsn - next <= MAX_NAMED_HOLES {
+            let missing = self.missing.entry(epoch).or_default();
+            for key in next..lsn {
+                missing.insert(key);
+            }
+        } else {
+            self.record_hole(epoch, next, lsn - 1);
         }
         if lsn > highest {
             self.highest.insert(epoch, lsn);
@@ -191,12 +213,98 @@ impl AppliedKeys {
             if next > highest {
                 return;
             }
-            let missing = self.missing.get(&epoch);
-            if missing.map(|m| m.contains(&next)).unwrap_or(false) {
+            if self.holds_hole(epoch, next) {
                 return;
             }
             self.contiguous.insert(epoch, next);
         }
+    }
+
+    /// Whether the reader is missing this key — named hole or wide hole.
+    fn holds_hole(&self, epoch: u64, key: u64) -> bool {
+        if self
+            .missing
+            .get(&epoch)
+            .map(|m| m.contains(&key))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        self.holes
+            .get(&epoch)
+            .map(|ranges| {
+                ranges
+                    .iter()
+                    .any(|(start, end)| key >= *start && key <= *end)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Close the hole this key fills.
+    fn clear_hole(&mut self, epoch: u64, key: u64) {
+        if let Some(missing) = self.missing.get_mut(&epoch) {
+            missing.remove(&key);
+        }
+        let Some(ranges) = self.holes.get_mut(&epoch) else {
+            return;
+        };
+        let mut split: Vec<(u64, u64)> = Vec::new();
+        ranges.retain(|(start, end)| {
+            if key < *start || key > *end {
+                return true;
+            }
+            // The key is inside this range: the range splits around it.
+            if *start < key {
+                split.push((*start, key - 1));
+            }
+            if key < *end {
+                split.push((key + 1, *end));
+            }
+            false
+        });
+        ranges.extend(split);
+        ranges.sort_unstable();
+    }
+
+    /// Record a hole that is too wide to name, as a range.
+    ///
+    /// The ranges are kept sorted and disjoint, and the number of them is
+    /// bounded: a peer that jumps again and again cannot make the reader
+    /// hold an unbounded number of ranges. When the bound is reached the
+    /// ranges are merged into one span, which is **conservative** — a merged
+    /// span is a wider hole than the truth, so the watermark stops earlier
+    /// and the reader claims less than it holds, which is the safe side.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R21.
+    fn record_hole(&mut self, epoch: u64, start: u64, end: u64) {
+        if end < start {
+            return;
+        }
+        let ranges = self.holes.entry(epoch).or_default();
+        ranges.push((start, end));
+        ranges.sort_unstable();
+
+        // Merge the overlapping and adjacent ranges.
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges.iter() {
+            match merged.last_mut() {
+                Some(last) if *start <= last.1.saturating_add(1) => {
+                    if *end > last.1 {
+                        last.1 = *end;
+                    }
+                }
+                _ => merged.push((*start, *end)),
+            }
+        }
+
+        // And bound the number of them.
+        if merged.len() > MAX_NAMED_HOLES as usize {
+            let first = merged.first().map(|(start, _)| *start).unwrap_or(start);
+            let last = merged.last().map(|(_, end)| *end).unwrap_or(end);
+            merged = vec![(first, last)];
+        }
+
+        *ranges = merged;
     }
 
     /// Open the applied run for a writer at a known cut.
@@ -212,6 +320,9 @@ impl AppliedKeys {
         self.contiguous.insert(epoch, cut);
         self.highest.insert(epoch, cut);
         self.missing.entry(epoch).or_default().clear();
+        // The wide holes go too: the snapshot carries everything up to the
+        // cut, so there is no hole under it any more.
+        self.holes.entry(epoch).or_default().clear();
         // The cut is the run's floor, and it does not move: the snapshot
         // carries everything up to it.
         self.cuts.insert(epoch, cut);
@@ -249,10 +360,20 @@ impl AppliedKeys {
 
     /// Whether the reader holds the writer's state at its watermark.
     pub fn is_contiguous(&self, epoch: u64) -> bool {
-        self.missing
+        if self
+            .missing
             .get(&epoch)
-            .map(|m| m.is_empty())
-            .unwrap_or(true)
+            .map(|m| !m.is_empty())
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        // A hole that is too wide to name is still a hole.
+        !self
+            .holes
+            .get(&epoch)
+            .map(|r| !r.is_empty())
+            .unwrap_or(false)
     }
 
     /// Whether the reader already applied a **different** entry at this writer
@@ -651,5 +772,43 @@ mod tests {
         // The newest ones are still remembered.
         let newest = APPLIED_ENTRY_DIGEST_WINDOW as u64 + 10;
         assert!(keys.equivocated(1, newest, &[9u8; 32]));
+    }
+
+    #[test]
+    fn a_wide_jump_does_not_name_every_key() {
+        // The width of the jump is the **peer's** choice. A peer that
+        // chose a key of two to the sixty-fourth power must not make the
+        // reader hold two to the sixty-fourth power keys.
+        let mut keys = AppliedKeys::default();
+        keys.observe(1, 1);
+        assert_eq!(keys.observe(1, u64::MAX), KeyOutcome::Gap);
+
+        // The hole is bounded: it is not named key by key.
+        assert!(
+            keys.missing(1).len() <= MAX_NAMED_HOLES as usize,
+            "the hole is not named key by key"
+        );
+
+        // And the watermark does not move over it: the reader does not hold
+        // the writer's state above a hole it cannot name.
+        assert_eq!(keys.watermark(1), 1);
+        assert!(!keys.is_contiguous(1));
+
+        // A key inside the wide hole is a key the reader was missing, and it
+        // is accepted.
+        assert_eq!(keys.observe(1, 1_000_000), KeyOutcome::Applied);
+        assert_eq!(keys.highest(1), u64::MAX);
+    }
+
+    #[test]
+    fn a_wide_hole_still_stops_the_watermark() {
+        let mut keys = AppliedKeys::default();
+        keys.observe(1, 1);
+        keys.observe(1, u64::MAX);
+        // The key that fills the hole's own start is applied, and the run
+        // does not move over the rest of the hole.
+        assert_eq!(keys.observe(1, 2), KeyOutcome::Applied);
+        assert_eq!(keys.watermark(1), 2);
+        assert!(!keys.is_contiguous(1));
     }
 }

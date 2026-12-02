@@ -1900,7 +1900,31 @@ impl MVCCEngine {
                                             if epoch == entry.writer_epoch
                                                 && key == entry.writer_lsn
                                     );
-                                    if !at_the_installed_key {
+                                    // The installed version's key is **older**
+                                    // than the delete's: the delete is a newer
+                                    // write, and the ordering rule is what
+                                    // decides it. The watermark's refusal does
+                                    // not take that away.
+                                    //
+                                    // It matters after a snapshot: the
+                                    // snapshot's rows keep their own older
+                                    // keys, and the reader advertises the
+                                    // cut. A delete the writer made after one
+                                    // of those rows' keys and before the cut
+                                    // is at or below the watermark, and
+                                    // refusing it would leave the reader
+                                    // holding a row the writer had deleted,
+                                    // for good.
+                                    //
+                                    // See RFC-0978 §The requirements, R3, R4
+                                    // and R13.
+                                    let installed_is_older = matches!(
+                                        store.installed_ordering_key(target_row_id),
+                                        Some((epoch, key))
+                                            if epoch == entry.writer_epoch
+                                                && key < entry.writer_lsn
+                                    );
+                                    if !at_the_installed_key && !installed_is_older {
                                         if !store.is_deleted(target_row_id) {
                                             return Err(Error::WalEntryLsnRegression {
                                                 expected: watermark,
@@ -1988,7 +2012,8 @@ impl MVCCEngine {
                             // and a row this node wrote does not.
                             //
                             // See RFC-0978 §The requirements, R3 and R12.
-                            let origin = if entry.flags.contains(WalFlags::REMOTE) {
+                            let remote = entry.flags.contains(WalFlags::REMOTE);
+                            let origin = if remote {
                                 RowOrigin::Replicated
                             } else {
                                 RowOrigin::Local
@@ -1998,13 +2023,82 @@ impl MVCCEngine {
                             } else {
                                 (0, 0)
                             };
-                            store.mark_deleted_with_origin(
-                                entry.row_id,
-                                entry.txn_id,
-                                origin,
-                                writer_epoch,
-                                ordering_key,
-                            );
+
+                            // A **remote** entry is addressed by its **key**,
+                            // and it takes the reader's own number for the
+                            // row it names.
+                            //
+                            // The relay put the peer's entry into this
+                            // node's log with the peer's own row number, and
+                            // that number means nothing here: it is the
+                            // writer's numbering, not the reader's. A
+                            // recovery that used it would delete whatever the
+                            // reader holds at that number - very often a row
+                            // the reader wrote itself - and the peer's
+                            // delete would be lost.
+                            //
+                            // This is the same rule the insert path follows,
+                            // and for the same reason: a remote entry is a
+                            // replicated write, however it arrives.
+                            //
+                            // See RFC-0978 §The requirements, R1, R12 and R22.
+                            let target_row_id = if remote {
+                                match deserialize_row_payload(&entry.data) {
+                                    Ok(decoded) => {
+                                        let mut version = decoded.version;
+                                        if let Some(ref names) = decoded.column_names {
+                                            version.data = map_row_by_name(
+                                                store.schema().as_ref(),
+                                                names,
+                                                &version.data,
+                                            );
+                                        }
+                                        store.row_at_row_key(&version.data)
+                                    }
+                                    Err(_) => None,
+                                }
+                            } else {
+                                Some(entry.row_id)
+                            };
+
+                            match target_row_id {
+                                Some(row_id) => {
+                                    // A peer's delete may not take a row the
+                                    // reader wrote. The row is the reader's
+                                    // own fact, and the delete is refused.
+                                    //
+                                    // See RFC-0978 §The requirements, R22.
+                                    if remote && store.holds_reader_own_row(row_id) {
+                                        tracing::warn!(
+                                            table = %table_name,
+                                            row = %row_id,
+                                            "recovery: a peer's delete names a row this \
+                                             reader wrote, and it is left alone"
+                                        );
+                                    } else {
+                                        store.mark_deleted_with_origin(
+                                            row_id,
+                                            entry.txn_id,
+                                            origin,
+                                            writer_epoch,
+                                            ordering_key,
+                                        );
+                                    }
+                                }
+                                None => {
+                                    // The key names a row the reader does
+                                    // not hold, and a delete the reader
+                                    // cannot apply is not applied to some
+                                    // other row instead.
+                                    //
+                                    // See RFC-0978 §The requirements, R1 and R27.
+                                    tracing::warn!(
+                                        table = %table_name,
+                                        "recovery: a peer's delete names a key this reader \
+                                         does not hold, and it is skipped"
+                                    );
+                                }
+                            }
                         }
                     }
                     Err(e) => {
@@ -9548,6 +9642,166 @@ mod tests {
             .row_at_row_key(&Row::from_values(vec![Value::integer(1), Value::text("a")]))
             .expect("the row is held");
         assert_eq!(row, 1, "the row is held under one number");
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A restart does not replay a peer's **delete** over the reader's own.
+    ///
+    /// The relay puts the peer's entries into this node's own log with the
+    /// peer's own row numbers, and a restart replays that log. A remote
+    /// delete that used the entry's row number would take out whatever the
+    /// reader holds at that number - very often a row the reader wrote - and
+    /// the peer's delete would be lost.
+    ///
+    /// See RFC-0978 §The requirements, R1, R12 and R22.
+    #[test]
+    fn a_restart_does_not_replay_a_peers_delete_over_the_readers_own() {
+        let engine = engine_with_users();
+        let store = engine.get_version_store("users").unwrap();
+
+        // The reader's own row, at number 1.
+        store.add_version(
+            1,
+            RowVersion::new(
+                1,
+                Row::from_values(vec![Value::integer(1), Value::text("mine")]),
+            ),
+        );
+
+        // A peer's delete, in the writer's numbering, at number 1 - and it
+        // names the reader's own key.
+        let mut entry = delete_entry(7, 1, 1, vec![Value::integer(1), Value::text("mine")]);
+        entry.flags = WalFlags::REMOTE;
+
+        engine
+            .apply_wal_entry_mode(entry, ApplyMode::Recovery)
+            .expect("the replay must be handled");
+
+        // The reader's own row is still the reader's own row, and it is not
+        // deleted.
+        assert_eq!(
+            store.row_origin(1),
+            Some(RowOrigin::Local),
+            "the reader's row is still the reader's row"
+        );
+        assert!(
+            !store.is_deleted(1),
+            "a peer's delete may not remove the reader's own row"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A restart replays a peer's delete onto the row the **reader** holds
+    /// under that key.
+    ///
+    /// The remote delete is addressed by its key, and the row it names is
+    /// the row the reader holds - the peer's own row, at the reader's own
+    /// number.
+    ///
+    /// See RFC-0978 §The requirements, R1, R12 and R22.
+    #[test]
+    fn a_restart_replays_a_peers_delete_onto_the_row_the_reader_holds() {
+        let engine = engine_with_users();
+        let store = engine.get_version_store("users").unwrap();
+
+        // A peer's row arrives - a remote insert, in the writer's
+        // numbering, at number 1 - and the reader gives it a number of its
+        // own.
+        let mut insert = insert_entry(
+            "users",
+            &USERS_COLUMNS,
+            1,
+            vec![Value::integer(5), Value::text("theirs")],
+        );
+        insert.writer_epoch = 7;
+        insert.writer_lsn = 1;
+        insert.flags = WalFlags::REMOTE;
+        engine
+            .apply_wal_entry_mode(insert, ApplyMode::Recovery)
+            .expect("the peer's row must be applied");
+
+        let peer_row = store
+            .row_at_row_key(&Row::from_values(vec![
+                Value::integer(5),
+                Value::text("theirs"),
+            ]))
+            .expect("the peer's row is held");
+
+        // The peer's delete of that row comes back with the restart.
+        let mut entry = delete_entry(7, 2, 1, vec![Value::integer(5), Value::text("theirs")]);
+        entry.flags = WalFlags::REMOTE;
+        engine
+            .apply_wal_entry_mode(entry, ApplyMode::Recovery)
+            .expect("the replay must be handled");
+
+        assert!(
+            store.is_deleted(peer_row),
+            "the peer's delete takes the row the reader holds for that key"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A peer's delete is not refused for being below the watermark when the
+    /// row it names is older.
+    ///
+    /// The snapshot's rows keep their own older keys, and the reader
+    /// advertises the cut. A delete the writer made after one of those rows'
+    /// keys is at or below the watermark, and refusing it would leave the
+    /// reader holding a row the writer had deleted, for good.
+    ///
+    /// See RFC-0978 §The requirements, R3, R4 and R13.
+    #[test]
+    fn a_delete_after_a_snapshots_row_is_not_refused_by_the_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.bin");
+        {
+            use crate::storage::mvcc::snapshot::SnapshotWriter;
+
+            let schema = SchemaBuilder::new("users")
+                .column("id", DataType::Integer, false, true)
+                .column("name", DataType::Text, true, false)
+                .build();
+            let mut writer = SnapshotWriter::with_source_lsn(&path, 1000).unwrap();
+            writer.write_schema(&schema).unwrap();
+            // The row carries its own key: 5, which is older than the cut.
+            let mut version = RowVersion::new(
+                1,
+                Row::from_values(vec![Value::integer(1), Value::text("old")]),
+            );
+            version.ordering_key = 5;
+            version.writer_epoch = 7;
+            writer.append_row(1, &version).unwrap();
+            writer.finalize().unwrap();
+        }
+
+        let engine = engine_with_users();
+        engine
+            .install_snapshot_set(&[("users".to_string(), path)], 1000, 7)
+            .expect("the snapshot must install");
+        let store = engine.get_version_store("users").unwrap();
+
+        let held = store
+            .row_at_row_key(&Row::from_values(vec![
+                Value::integer(1),
+                Value::text("old"),
+            ]))
+            .expect("the row is held");
+
+        // The writer deletes that row with a key of 95: below the cut the
+        // reader advertises, and newer than the row's own key of 5.
+        let mut entry = delete_entry(7, 95, 1, vec![Value::integer(1), Value::text("old")]);
+        entry.writer_epoch = 7;
+        engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect("the delete must be applied");
+
+        assert!(
+            store.is_deleted(held),
+            "the delete the writer made must reach the reader"
+        );
 
         engine.close_engine().unwrap();
     }
