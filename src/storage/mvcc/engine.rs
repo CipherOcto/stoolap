@@ -5433,6 +5433,16 @@ impl MVCCEngine {
             }
 
             let store = self.get_version_store(&table_name_lower)?;
+            // The snapshot installs into a **live** reader, and a replicated
+            // apply that arrives at the same time must not interleave with
+            // it: the two would each install a row for one key, and the
+            // reader would hold two rows under that key.
+            //
+            // The store's apply lock is held for the whole of the segment's
+            // install, the same lock the replicated apply takes.
+            //
+            // See RFC-0978 §The requirements, R6 and R13.
+            let _replicated_apply_guard = store.replicated_apply_guard();
             let mut rows = 0u64;
             reader.for_each(|row_id, version| {
                 // The row's own key when it has one, and the cut otherwise:
