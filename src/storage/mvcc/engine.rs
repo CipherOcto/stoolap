@@ -1359,6 +1359,18 @@ impl MVCCEngine {
                     }
                 };
                 let mut row_version = decoded.version;
+                // An entry marked **remote** is a peer's write, even when the
+                // recovery replays it: the relay puts the peer's entries into
+                // this node's own log, and a restart replays that log. So a
+                // remote entry is addressed by its **key**, it takes a
+                // **reader-local** number, and it may not replace a row the
+                // reader wrote - exactly as when it first arrived.
+                //
+                // The recovery path's own entries are the reader's own
+                // writes, and they keep the reader's own row id.
+                //
+                // See RFC-0978 section The requirements, R1, R12, R16 and R22.
+                let remote = entry.flags.contains(WalFlags::REMOTE);
                 let store = match self.get_version_store(&table_name) {
                     Ok(store) => store,
                     Err(e) => {
@@ -1388,7 +1400,7 @@ impl MVCCEngine {
                 // reader's state decided by which apply ran last.
                 //
                 // See RFC-0978 §The requirements, R1, R3 and R6.
-                let _replicated_apply_guard = if mode == ApplyMode::Replicated {
+                let _replicated_apply_guard = if mode == ApplyMode::Replicated || remote {
                     Some(store.replicated_apply_guard())
                 } else {
                     None
@@ -1453,7 +1465,9 @@ impl MVCCEngine {
                         // than letting the peer's row take the reader's fact.
                         //
                         // See RFC-0978 §The requirements, R12.
-                        if mode == ApplyMode::Replicated && store.holds_reader_own_row(row_id) {
+                        if (mode == ApplyMode::Replicated || remote)
+                            && store.holds_reader_own_row(row_id)
+                        {
                             return Err(Error::WalEntryKeyConflict {
                                 table: table_name,
                                 detail: format!(
@@ -1465,7 +1479,7 @@ impl MVCCEngine {
                         row_id
                     }
                     None => {
-                        if mode == ApplyMode::Replicated {
+                        if mode == ApplyMode::Replicated || remote {
                             // A row the reader does not have yet gets a
                             // **reader-local** id, and the reader-local id
                             // is derived the way the reader's own insert
@@ -1566,7 +1580,25 @@ impl MVCCEngine {
                             Some((epoch, key))
                                 if epoch == entry.writer_epoch && key == entry.writer_lsn
                         );
-                        if !at_the_installed_key {
+                        // The installed version's key is **older** than the
+                        // entry's: the entry is a newer write, and the
+                        // ordering rule is what decides it. The watermark's
+                        // refusal does not take that away.
+                        //
+                        // It matters after a snapshot: the snapshot's rows
+                        // keep their own older keys, and the reader
+                        // advertises the cut. A write the writer made after
+                        // one of those rows' keys and before the cut is at
+                        // or below the watermark, and refusing it would
+                        // leave the reader holding the older row for good.
+                        //
+                        // See RFC-0978 §The requirements, R3, R4 and R13.
+                        let installed_is_older = matches!(
+                            store.installed_ordering_key(target_row_id),
+                            Some((epoch, key))
+                                if epoch == entry.writer_epoch && key < entry.writer_lsn
+                        );
+                        if !at_the_installed_key && !installed_is_older {
                             if !store.holds_content(target_row_id, &row_version) {
                                 // The entry is refused: it is at or below the
                                 // watermark, and the watermark says the
@@ -9306,6 +9338,130 @@ mod tests {
             !err.to_string().is_empty(),
             "the refusal must say something"
         );
+    }
+
+    /// A restart does not replay a peer's row over the reader's own.
+    ///
+    /// The relay puts the peer's entries into this node's own log, and a
+    /// restart replays that log. The replayed entry carries the **writer's**
+    /// row number, and a replay that used it would land the peer's row on
+    /// whatever the reader holds at that number — very often a row the
+    /// reader wrote itself.
+    ///
+    /// See RFC-0978 §The requirements, R1, R12, R16 and R22.
+    #[test]
+    fn a_restart_does_not_replay_a_peers_row_over_the_readers_own() {
+        let engine = engine_with_users();
+        let store = engine.get_version_store("users").unwrap();
+
+        // The reader's own row, at number 1.
+        store.add_version(
+            1,
+            RowVersion::new(
+                1,
+                Row::from_values(vec![Value::integer(1), Value::text("mine")]),
+            ),
+        );
+
+        // A peer's row, in the writer's numbering, at number 1 — and under
+        // a key of its own.
+        let mut entry = insert_entry(
+            "users",
+            &USERS_COLUMNS,
+            1,
+            vec![Value::integer(5), Value::text("theirs")],
+        );
+        entry.writer_epoch = 7;
+        entry.writer_lsn = 1;
+        entry.flags = WalFlags::REMOTE;
+
+        engine
+            .apply_wal_entry_mode(entry, ApplyMode::Recovery)
+            .expect("the replay must apply");
+
+        // The reader's row is still the reader's row.
+        assert_eq!(
+            store.row_origin(1),
+            Some(RowOrigin::Local),
+            "the reader's row is still the reader's row"
+        );
+
+        // And the peer's row is under the key it carries, at a number the
+        // reader chose.
+        let peer_row = store.row_at_row_key(&Row::from_values(vec![
+            Value::integer(5),
+            Value::text("theirs"),
+        ]));
+        assert_eq!(peer_row, Some(5), "the peer's row is under its own key");
+        assert_ne!(peer_row, Some(1), "and not on the reader's own row");
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A write that came after a snapshot's row is not refused for being
+    /// below the watermark.
+    ///
+    /// The snapshot's rows keep their own older keys, and the reader
+    /// advertises the cut. A write the writer made after one of those
+    /// rows' keys and before the cut is at or below the watermark, and
+    /// refusing it would leave the reader holding the older row for good.
+    ///
+    /// See RFC-0978 §The requirements, R3, R4 and R13.
+    #[test]
+    fn a_write_after_a_snapshots_row_is_not_refused_by_the_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.bin");
+        {
+            use crate::storage::mvcc::snapshot::SnapshotWriter;
+
+            let schema = SchemaBuilder::new("users")
+                .column("id", DataType::Integer, false, true)
+                .column("name", DataType::Text, true, false)
+                .build();
+            let mut writer = SnapshotWriter::with_source_lsn(&path, 1000).unwrap();
+            writer.write_schema(&schema).unwrap();
+            // The row carries its own key: 5, which is older than the cut.
+            let mut version = RowVersion::new(
+                1,
+                Row::from_values(vec![Value::integer(1), Value::text("old")]),
+            );
+            version.ordering_key = 5;
+            version.writer_epoch = 7;
+            writer.append_row(1, &version).unwrap();
+            writer.finalize().unwrap();
+        }
+
+        let engine = engine_with_users();
+        engine
+            .install_snapshot_set(&[("users".to_string(), path)], 1000, 7)
+            .expect("the snapshot must install");
+        let store = engine.get_version_store("users").unwrap();
+
+        // The writer's later write on the same row: its key is 95, which is
+        // below the cut the reader advertises, and newer than the row's own
+        // key of 5.
+        let mut entry = insert_entry(
+            "users",
+            &USERS_COLUMNS,
+            1,
+            vec![Value::integer(1), Value::text("new")],
+        );
+        entry.writer_epoch = 7;
+        entry.writer_lsn = 95;
+        engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect("the newer write must be applied");
+
+        // The reader holds the newer content.
+        let held = store
+            .row_at_row_key(&Row::from_values(vec![
+                Value::integer(1),
+                Value::text("new"),
+            ]))
+            .expect("the row is held");
+        assert!(held > 0);
+
+        engine.close_engine().unwrap();
     }
 
     /// A local commit may not replace a row a **peer** wrote.
