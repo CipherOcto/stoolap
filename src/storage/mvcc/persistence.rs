@@ -1158,6 +1158,17 @@ fn deserialize_row_values(data: &[u8], pos: &mut usize) -> Result<Vec<Value>> {
     *pos += 4;
 
     let mut values = Vec::with_capacity(value_count);
+    // The count is a **claim**, not a fact: the bytes are the fact. A
+    // payload that claims more values than the payload can hold is refused
+    // **before** the allocation, because the allocation is the denial of
+    // service: a four-billion value claim is a four-billion element
+    // reservation, and the reader that honours it is the reader that dies.
+    // Every value costs at least its four-byte length prefix, so the count
+    // cannot be larger than a quarter of what is left.
+    if value_count > data.len().saturating_sub(*pos) / 4 {
+        return Err(Error::internal("value count exceeds the payload"));
+    }
+
     for _ in 0..value_count {
         if *pos + 4 > data.len() {
             return Err(Error::internal("missing value length"));
@@ -1207,6 +1218,17 @@ fn deserialize_row_version_v1(data: &[u8]) -> Result<RowVersion> {
     pos += 4;
 
     let mut values = Vec::with_capacity(value_count);
+    // The count is a **claim**, not a fact: the bytes are the fact. A
+    // payload that claims more values than the payload can hold is refused
+    // **before** the allocation, because the allocation is the denial of
+    // service: a four-billion value claim is a four-billion element
+    // reservation, and the reader that honours it is the reader that dies.
+    // Every value costs at least its four-byte length prefix, so the count
+    // cannot be larger than a quarter of what is left.
+    if value_count > data.len().saturating_sub(pos) / 4 {
+        return Err(Error::internal("value count exceeds the payload"));
+    }
+
     for _ in 0..value_count {
         if pos + 4 > data.len() {
             return Err(Error::internal("missing value length"));
@@ -1273,6 +1295,17 @@ fn deserialize_row_version_v3(data: &[u8]) -> Result<RowVersion> {
     pos += 4;
 
     let mut values = Vec::with_capacity(value_count);
+    // The count is a **claim**, not a fact: the bytes are the fact. A
+    // payload that claims more values than the payload can hold is refused
+    // **before** the allocation, because the allocation is the denial of
+    // service: a four-billion value claim is a four-billion element
+    // reservation, and the reader that honours it is the reader that dies.
+    // Every value costs at least its four-byte length prefix, so the count
+    // cannot be larger than a quarter of what is left.
+    if value_count > data.len().saturating_sub(pos) / 4 {
+        return Err(Error::internal("value count exceeds the payload"));
+    }
+
     for _ in 0..value_count {
         if pos + 4 > data.len() {
             return Err(Error::internal("missing value length"));
@@ -1329,6 +1362,17 @@ fn deserialize_row_version_v2(data: &[u8]) -> Result<RowVersion> {
     pos += 4;
 
     let mut values = Vec::with_capacity(value_count);
+    // The count is a **claim**, not a fact: the bytes are the fact. A
+    // payload that claims more values than the payload can hold is refused
+    // **before** the allocation, because the allocation is the denial of
+    // service: a four-billion value claim is a four-billion element
+    // reservation, and the reader that honours it is the reader that dies.
+    // Every value costs at least its four-byte length prefix, so the count
+    // cannot be larger than a quarter of what is left.
+    if value_count > data.len().saturating_sub(pos) / 4 {
+        return Err(Error::internal("value count exceeds the payload"));
+    }
+
     for _ in 0..value_count {
         if pos + 4 > data.len() {
             return Err(Error::internal("missing value length"));
@@ -2345,6 +2389,41 @@ mod tests {
         assert_eq!(
             super::from_str_versioned("NUMERIC", 1).unwrap(),
             DataType::Float
+        );
+    }
+
+    /// A payload that claims more values than it can hold is refused
+    /// **before** the allocation.
+    ///
+    /// The claim is four billion values: honouring it is a four-billion
+    /// element reservation, and the reader that honours it is the reader
+    /// that dies. The bytes are the fact, and the bytes say there are
+    /// none.
+    #[test]
+    fn a_value_count_beyond_the_payload_is_refused_before_the_allocation() {
+        // A v1 payload: the header, then a value count of u32::MAX.
+        let mut payload = vec![0u8; 40];
+        payload[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        // The v1 reader refuses it, and refuses it *cheaply*.
+        let outcome = super::deserialize_row_version_v1(&payload);
+        assert!(
+            outcome.is_err(),
+            "a payload that claims four billion values must be refused"
+        );
+        let error = outcome.unwrap_err().to_string();
+        assert!(
+            error.contains("value count exceeds the payload"),
+            "the refusal says why, got: {error}"
+        );
+
+        // And the canonicalizer treats an unreadable payload as opaque
+        // rather than failing: the reader cannot say what it says, and an
+        // opaque payload is compared as it is (RFC-0978 Rule R5).
+        assert_eq!(
+            super::canonical_row_payload(&payload),
+            payload,
+            "an unreadable payload is returned unchanged"
         );
     }
 
