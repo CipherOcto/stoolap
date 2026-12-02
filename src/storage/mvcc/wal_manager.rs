@@ -1208,6 +1208,17 @@ pub struct WALManager {
     current_lsn: AtomicU64,
     /// Previous LSN for entry chaining (enables backward traversal)
     previous_lsn: AtomicU64,
+    /// This writer's own position in **its own** number space.
+    ///
+    /// The file's LSN counts every entry in the log, this node's writes and
+    /// the entries it relays. The writer's number space counts only the
+    /// writer's own writes, and the two must not be the same counter: a node
+    /// that both writes and relays would leave a hole in its own number
+    /// space wherever a relayed entry took a slot, and a reader of that
+    /// space would see a gap that is not a gap.
+    ///
+    /// See RFC-0978 section The requirements, R10 and R14.
+    own_writer_lsn: AtomicU64,
     /// Write buffer
     buffer: Mutex<Vec<u8>>,
     /// Flush trigger size
@@ -1479,12 +1490,15 @@ impl WALManager {
         // This node's writer epoch, stable across restarts.
         let writer_epoch = Self::load_or_create_epoch(&path)?;
 
+        let own_writer_lsn = Self::recover_own_writer_lsn(&path, writer_epoch);
+
         Ok(Self {
             path,
             wal_file: Mutex::new(wal_file),
             current_wal_file: Mutex::new(wal_filename),
             current_lsn: AtomicU64::new(initial_lsn),
             previous_lsn: AtomicU64::new(initial_lsn),
+            own_writer_lsn: AtomicU64::new(own_writer_lsn),
             buffer: Mutex::new(Vec::with_capacity(buffer_size)),
             flush_trigger,
             max_wal_size,
@@ -1500,6 +1514,39 @@ impl WALManager {
             in_flight_writes: AtomicU64::new(0),
             writer_epoch,
         })
+    }
+
+    /// The writer's own position in its own number space, recovered from the
+    /// log's files.
+    ///
+    /// The newest file is read first: the writer's positions only grow, so
+    /// the last own entry in the newest file that holds one is the counter's
+    /// value.
+    fn recover_own_writer_lsn(path: &Path, writer_epoch: u64) -> u64 {
+        let mut files: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if (name.starts_with("wal-") || name.starts_with("wal_")) && name.ends_with(".log")
+                {
+                    files.push(entry.path());
+                }
+            }
+        }
+        files.sort_by_key(|p| {
+            p.file_name()
+                .map(|n| Self::extract_lsn_from_filename(&n.to_string_lossy()).unwrap_or(0))
+                .unwrap_or(0)
+        });
+
+        let mut max_lsn = 0;
+        for file in files.iter().rev() {
+            let lsn = find_max_own_writer_lsn(file, writer_epoch);
+            if lsn > max_lsn {
+                max_lsn = lsn;
+            }
+        }
+        max_lsn
     }
 
     /// This node's writer epoch, read from the WAL directory or created on
@@ -1598,7 +1645,13 @@ impl WALManager {
         // See RFC-0978 §The requirements, R14.
         if entry.writer_lsn == 0 {
             entry.writer_epoch = self.writer_epoch;
-            entry.writer_lsn = entry.lsn;
+            // The writer's position is the writer's own count, and not the
+            // file's LSN: the entries this node relays take slots in the
+            // file's LSN space, and a writer's number space that carried
+            // them would have holes in it.
+            //
+            // See RFC-0978 section The requirements, R10 and R14.
+            entry.writer_lsn = self.own_writer_lsn.fetch_add(1, Ordering::SeqCst) + 1;
         }
 
         // Update previous_lsn for next entry's chain link
@@ -2109,6 +2162,21 @@ impl WALManager {
                 if entry.is_abort_marker() {
                     // The writer knows this transaction will never commit.
                     aborted_txns.insert(entry.txn_id);
+                    // The **marker** is served, and the transaction's other
+                    // entries are not.
+                    //
+                    // The slot is the writer's, and the writer filled it: the
+                    // reader must be told that it will never carry a
+                    // committed transaction, or the reader waits for an
+                    // entry that is not coming and its watermark never
+                    // advances past the slot. The marker says "this
+                    // transaction is void" in one entry, and the entries it
+                    // voids are not served at all.
+                    //
+                    // See RFC-0978 section The requirements, R9 and R10.
+                    if entry.writer_lsn >= from_writer_lsn && entry.writer_lsn <= to_writer_lsn {
+                        served.push(entry);
+                    }
                     continue;
                 }
                 if entry.writer_lsn >= from_writer_lsn && entry.writer_lsn <= to_writer_lsn {
@@ -2117,8 +2185,10 @@ impl WALManager {
             }
         }
 
-        // The entries of an aborted transaction are not served.
-        served.retain(|entry| !aborted_txns.contains(entry.txn_id));
+        // The entries of an aborted transaction are not served - except the
+        // marker, which is how the reader learns that the transaction is
+        // void.
+        served.retain(|entry| !aborted_txns.contains(entry.txn_id) || entry.is_abort_marker());
         served.sort_by_key(|entry| entry.writer_lsn);
 
         // The holes in the writer's space. The tail of the range is a hole
@@ -3092,6 +3162,56 @@ impl Drop for WALManager {
 }
 
 /// Find the last LSN in a WAL file (32-byte header format)
+/// The writer's own position in its own number space, recovered from the log.
+///
+/// The counter is not persisted beside the log: the log **is** the record.
+/// Every entry the writer wrote carries the writer's position, and the last
+/// of them is the counter's value. A restart resumes the writer's number
+/// space where it left it, and never hands out a position it has already
+/// used.
+///
+/// See RFC-0978 section The requirements, R10 and R14.
+fn find_max_own_writer_lsn(path: &Path, writer_epoch: u64) -> u64 {
+    let Ok(mut file) = File::open(path) else {
+        return 0;
+    };
+
+    let mut max_lsn: u64 = 0;
+    let mut header_buf = [0u8; 48];
+
+    while let Ok(()) = file.read_exact(&mut header_buf) {
+        let magic = u32::from_le_bytes(header_buf[0..4].try_into().unwrap());
+        if magic != WAL_ENTRY_MAGIC {
+            break;
+        }
+
+        let header_size = u16::from_le_bytes(header_buf[6..8].try_into().unwrap()) as usize;
+        let entry_size = u32::from_le_bytes(header_buf[24..28].try_into().unwrap()) as usize;
+
+        // The writer's key sits in the header's extension: the epoch at
+        // 32..40 and the writer's position at 40..48.
+        if header_size >= 48 {
+            let epoch = u64::from_le_bytes(header_buf[32..40].try_into().unwrap());
+            if epoch == writer_epoch {
+                let writer_lsn = u64::from_le_bytes(header_buf[40..48].try_into().unwrap());
+                if writer_lsn > max_lsn {
+                    max_lsn = writer_lsn;
+                }
+            }
+        }
+
+        let total_entry_size = entry_size + 4;
+        if file
+            .seek(SeekFrom::Current(total_entry_size as i64))
+            .is_err()
+        {
+            break;
+        }
+    }
+
+    max_lsn
+}
+
 fn find_last_lsn(path: &Path) -> Result<u64> {
     let mut file =
         File::open(path).map_err(|e| Error::internal(format!("failed to open WAL file: {}", e)))?;

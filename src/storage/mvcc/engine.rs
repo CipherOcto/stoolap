@@ -999,6 +999,26 @@ impl MVCCEngine {
         use crate::storage::mvcc::wal_manager::WALOperationType;
 
         if mode == ApplyMode::Replicated {
+            // An entry that carries **no writer's key** is refused.
+            //
+            // The writer's key is what orders the entry: it says which
+            // writer's number space the entry sits in, and where. An entry
+            // without one cannot be ordered against anything, and installing
+            // it would overwrite whatever is there with no rule to say
+            // whether it may. It is also the entry the relay would
+            // renumber into its own number space, which would hand a peer's
+            // row to the next peer as the relay's own writing.
+            //
+            // See RFC-0978 section The requirements, R3, R4 and R14.
+            if entry.writer_epoch == 0 || entry.writer_lsn == 0 {
+                return Err(Error::WalEntryDecode {
+                    table: entry.table_name.to_lowercase(),
+                    detail: "the entry carries no writer's key, and a replicated apply orders \
+                             what it installs"
+                        .to_string(),
+                });
+            }
+
             // A name from a peer becomes a key in the schema map, and the
             // schema map's keys become components of filesystem paths. A name
             // that is not an identifier is refused here, before it is used
@@ -1332,9 +1352,39 @@ impl MVCCEngine {
                 // it.
                 //
                 // See RFC-0978 §The requirements, R1 and R6.
-                let target_row_id = store
-                    .row_at_row_key(&row_version.data)
-                    .unwrap_or(entry.row_id);
+                let target_row_id = match store.row_at_row_key(&row_version.data) {
+                    Some(row_id) => row_id,
+                    None => {
+                        if mode == ApplyMode::Replicated {
+                            // A row the reader does not have yet gets a
+                            // **reader-local** id, and the reader-local id
+                            // is derived the way the reader's own insert
+                            // derives it: the primary key's value when the
+                            // key is an integer, and the reader's own
+                            // counter when it is not.
+                            //
+                            // The entry's row id is the writer's numbering,
+                            // and reusing it would land the peer's row on
+                            // whatever the reader holds at that number -
+                            // which is very often a row the reader wrote
+                            // itself. Two rows, one number, and the peer's
+                            // row wins.
+                            //
+                            // See RFC-0978 section The requirements, R1.
+                            let schema = store.schema().clone();
+                            let key_id = schema
+                                .pk_column_index()
+                                .and_then(|idx| row_version.data.get(idx))
+                                .and_then(|value| value.as_int64());
+                            match key_id {
+                                Some(id) => id,
+                                None => store.get_next_auto_increment_id(),
+                            }
+                        } else {
+                            entry.row_id
+                        }
+                    }
+                };
 
                 // Apply the version to the store.
                 //
@@ -1452,6 +1502,14 @@ impl MVCCEngine {
                                 ),
                             });
                         }
+                        InstallOutcome::NoOrderingKey => {
+                            return Err(Error::WalEntryDecode {
+                                table: table_name.clone(),
+                                detail: "the entry carries no ordering key, and a replicated \
+                                         apply orders what it installs"
+                                    .to_string(),
+                            });
+                        }
                         InstallOutcome::Equivocation { installed_key } => {
                             // Same writer, same key, different content: the
                             // writer said two different things about one place
@@ -1519,6 +1577,16 @@ impl MVCCEngine {
                             // that row id is the reader's own.
                             //
                             // See RFC-0978 §The requirements, R1.
+                            //
+                            // And the fallback is **not** the entry's row id.
+                            // In the recovery path that row id is the
+                            // reader's own; in the replicated path it is the
+                            // **writer's**, and a delete that fell back to it
+                            // would take out whatever the reader holds at
+                            // that number - a row the reader wrote, named by
+                            // a number the reader never chose.
+                            //
+                            // See RFC-0978 section The requirements, R1 and R6.
                             let target_row_id = match deserialize_row_payload(&entry.data) {
                                 Ok(decoded) => match decoded.column_names {
                                     Some(ref names) => {
@@ -1528,11 +1596,56 @@ impl MVCCEngine {
                                             names,
                                             &version.data,
                                         );
-                                        store.row_at_row_key(&version.data).unwrap_or(entry.row_id)
+                                        match store.row_at_row_key(&version.data) {
+                                            Some(row_id) => {
+                                                // The row's authority is checked
+                                                // on this path too. The reader
+                                                // refuses to install a row whose
+                                                // authority does not verify, and
+                                                // a delete that could take out
+                                                // such a row would let a peer
+                                                // remove a row the reader would
+                                                // never have accepted.
+                                                //
+                                                // See RFC-0978 section The
+                                                // requirements, R18.
+                                                crate::storage::mvcc::row_authority::verify_row_authority(
+                                                    store.schema().as_ref(),
+                                                    &version.data,
+                                                    &table_name,
+                                                )?;
+                                                row_id
+                                            }
+                                            None => {
+                                                return Err(Error::WalEntryDecode {
+                                                    table: table_name,
+                                                    detail: "the delete names a key the \
+                                                             reader does not hold, and a \
+                                                             replicated delete is addressed \
+                                                             by the key"
+                                                        .to_string(),
+                                                });
+                                            }
+                                        }
                                     }
-                                    None => entry.row_id,
+                                    None => {
+                                        return Err(Error::WalEntryDecode {
+                                            table: table_name,
+                                            detail: "the delete carries no column names, and \
+                                                     a replicated delete is addressed by \
+                                                     the key"
+                                                .to_string(),
+                                        });
+                                    }
                                 },
-                                Err(_) => entry.row_id,
+                                Err(_) => {
+                                    return Err(Error::WalEntryDecode {
+                                        table: table_name,
+                                        detail: "the delete's payload cannot be read, and a \
+                                                 replicated delete is addressed by the key"
+                                            .to_string(),
+                                    });
+                                }
                             };
 
                             // An **append-only** table refuses the delete
@@ -1656,6 +1769,15 @@ impl MVCCEngine {
                                             epoch = entry.writer_epoch,
                                             key = entry.writer_lsn
                                         ),
+                                    });
+                                }
+                                InstallOutcome::NoOrderingKey => {
+                                    return Err(Error::WalEntryDecode {
+                                        table: table_name.clone(),
+                                        detail:
+                                            "the entry carries no ordering key, and a replicated \
+                                         apply orders what it installs"
+                                                .to_string(),
                                     });
                                 }
                                 InstallOutcome::Equivocation { installed_key } => {

@@ -406,6 +406,19 @@ pub enum InstallOutcome {
         /// The ordering key of the version that is installed.
         installed_key: u64,
     },
+    /// The arriving version carries **no** ordering key: it cannot be
+    /// ordered against anything, and it is refused.
+    ///
+    /// A row version carries the ordering key of the write that produced
+    /// it (RFC-0978 Rule R3). A version without one says nothing about
+    /// where it sits in the writer's order, and installing it would
+    /// overwrite whatever is there with no rule to say whether it may.
+    /// The reader's own rows carry no key either, and those are a
+    /// different case: a **peer's** keyed version supersedes a local row,
+    /// while an **arriving** unkeyed version has no standing at all.
+    ///
+    /// See RFC-0978 section The requirements, R3 and R4.
+    NoOrderingKey,
 }
 
 impl fmt::Debug for RowVersion {
@@ -5127,10 +5140,19 @@ impl VersionStore {
     ) -> Option<InstallOutcome> {
         let installed_key = installed.ordering_key;
 
-        // A version with no key is older than any version with one: the
-        // reader's own rows carry no key, and a peer's keyed version
-        // supersedes them.
-        if ordering_key == 0 || installed_key == 0 {
+        // An arriving version with no ordering key has no standing: it
+        // cannot be ordered against anything, so it is refused rather
+        // than installed.
+        //
+        // See RFC-0978 section The requirements, R3 and R4.
+        if ordering_key == 0 {
+            return Some(InstallOutcome::NoOrderingKey);
+        }
+
+        // An installed version with no key is older than any version with
+        // one: the reader's own rows carry no key, and a peer's keyed
+        // version supersedes them.
+        if installed_key == 0 {
             return None;
         }
 

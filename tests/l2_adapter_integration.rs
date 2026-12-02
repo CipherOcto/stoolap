@@ -645,3 +645,266 @@ fn l2_t13_the_relay_serves_the_writer_it_is_asked_for() {
         "the relay holds the writer it relayed: {held:?}"
     );
 }
+
+// ── L2-T14: the replicated delete is addressed by the key, or not at all ──
+
+/// A replicated **delete** whose payload carries no column names.
+///
+/// The payload is the legacy format, so the values cannot be mapped onto the
+/// reader's columns and the key cannot be read out of them.
+///
+/// See RFC-0978 §The requirements, R1 and R2.
+fn replicated_delete_without_names(row_id: i64, writer_epoch: u64, writer_lsn: u64) -> Vec<u8> {
+    use stoolap::core::{Row, Value};
+    use stoolap::storage::mvcc::persistence::serialize_row_version;
+    use stoolap::storage::mvcc::version_store::RowVersion;
+    use stoolap::storage::mvcc::wal_manager::{WALEntry, WALOperationType};
+
+    let version = RowVersion::new(
+        1,
+        Row::from_values(vec![Value::integer(row_id), Value::text("victim")]),
+    );
+    let data = serialize_row_version(&version).expect("serialize the row version");
+    let mut entry = WALEntry::new(
+        1,
+        "users".to_string(),
+        row_id,
+        WALOperationType::Delete,
+        data,
+    );
+    entry.writer_epoch = writer_epoch;
+    entry.writer_lsn = writer_lsn;
+    entry.encode()
+}
+
+#[test]
+fn l2_t14_a_delete_that_cannot_be_mapped_is_refused_and_the_row_survives() {
+    // A delete that cannot be mapped by name cannot say which row it
+    // removes. The fallback — the entry's own row id — is the **writer's**
+    // numbering, and the reader's rows are numbered by the reader. A
+    // fallback would let a peer name a row the reader wrote by a number the
+    // reader never chose.
+    //
+    // The reader refuses the delete, and the row it holds is still there.
+    //
+    // See RFC-0978 §The requirements, R1, R6 and R12.
+    let (engine, _tmp, _) = make_persistent_engine("delete_writer");
+    let engine = Arc::new(engine);
+    let executor = Executor::new(Arc::clone(&engine));
+    executor
+        .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, val TEXT)")
+        .expect("CREATE TABLE");
+    executor
+        .execute("INSERT INTO users VALUES (1, 'mine')")
+        .expect("INSERT");
+    drop(executor);
+
+    let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+
+    let err = adapter
+        .apply_wal_entry(&seal(&replicated_delete_without_names(1, 7, 5)))
+        .expect_err("a delete that cannot be mapped must be refused");
+    assert!(
+        !matches!(err, SyncError::Equivocation { .. }),
+        "the refusal is the delete's own cause, got {err:?}"
+    );
+
+    let store = engine.get_version_store("users").expect("the users table");
+    assert_eq!(
+        store.row_count(),
+        1,
+        "the reader's own row must survive the refused delete"
+    );
+}
+
+// ── L2-T15: a peer's row gets a reader-local row id ──────────────────
+
+/// A replicated insert for a table whose key is **not** the row id.
+///
+/// The key is the name, so the reader's own rows and the peer's rows are
+/// numbered by two different counters, and the peer's number is not the
+/// reader's number.
+///
+/// See RFC-0978 §The requirements, R1 and R6.
+fn replicated_insert_by_name(
+    row_id: i64,
+    name: &str,
+    writer_epoch: u64,
+    writer_lsn: u64,
+) -> Vec<u8> {
+    use stoolap::core::{Row, Value};
+    use stoolap::storage::mvcc::persistence::serialize_row_version_with_names;
+    use stoolap::storage::mvcc::version_store::RowVersion;
+    use stoolap::storage::mvcc::wal_manager::{WALEntry, WALOperationType};
+
+    let version = RowVersion::new(
+        1,
+        Row::from_values(vec![Value::text(name), Value::text("theirs")]),
+    );
+    let names = vec!["name".to_string(), "val".to_string()];
+    let data =
+        serialize_row_version_with_names(&version, &names).expect("serialize the row version");
+    let mut entry = WALEntry::new(
+        1,
+        "people".to_string(),
+        row_id,
+        WALOperationType::Insert,
+        data,
+    );
+    entry.writer_epoch = writer_epoch;
+    entry.writer_lsn = writer_lsn;
+    entry.encode()
+}
+
+#[test]
+fn l2_t15_a_peers_row_does_not_land_on_the_readers_own_row() {
+    // The reader wrote a row of its own, and the peer wrote a row whose
+    // number happens to be the same. The numbers are not the same space:
+    // the reader's row id is the reader's, and the peer's row id is the
+    // peer's. The peer's row gets a **reader-local** id, and the reader's
+    // own row is not overwritten.
+    //
+    // See RFC-0978 §The requirements, R1 and R6.
+    let (engine, _tmp, _) = make_persistent_engine("name_keyed_writer");
+    let engine = Arc::new(engine);
+    let executor = Executor::new(Arc::clone(&engine));
+    executor
+        .execute("CREATE TABLE people (name TEXT PRIMARY KEY, val TEXT)")
+        .expect("CREATE TABLE");
+    executor
+        .execute("INSERT INTO people VALUES ('mine', 'ours')")
+        .expect("INSERT");
+    drop(executor);
+
+    let store = engine
+        .get_version_store("people")
+        .expect("the people table");
+    let mine = store.row_at_row_key(&stoolap::core::Row::from_values(vec![
+        stoolap::core::Value::text("mine"),
+        stoolap::core::Value::text("ours"),
+    ]));
+    let mine_row_id = mine.expect("the reader's own row has an id");
+
+    let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+
+    // The peer's row carries the reader's own row id — the collision the
+    // fallback used to cause.
+    adapter
+        .apply_wal_entry(&seal(&replicated_insert_by_name(
+            mine_row_id,
+            "theirs",
+            7,
+            5,
+        )))
+        .expect("the peer's row must be applied");
+
+    assert_eq!(
+        store.row_count(),
+        2,
+        "the reader holds its own row and the peer's, not one row"
+    );
+    let still_mine = store.row_at_row_key(&stoolap::core::Row::from_values(vec![
+        stoolap::core::Value::text("mine"),
+        stoolap::core::Value::text("ours"),
+    ]));
+    assert_eq!(
+        still_mine,
+        Some(mine_row_id),
+        "the reader's own row kept its id and its content"
+    );
+}
+
+// ── L2-T16: an entry with no ordering key is refused ──────────────────
+
+#[test]
+fn l2_t16_an_entry_with_no_ordering_key_is_refused() {
+    // A row version carries the ordering key of the write that produced it.
+    // An entry with none cannot be ordered against anything, so installing
+    // it would overwrite whatever is there with no rule to say whether it
+    // may.
+    //
+    // See RFC-0978 §The requirements, R3 and R4.
+    let (engine, _tmp, _) = make_persistent_engine("unkeyed_writer");
+    let engine = Arc::new(engine);
+    let executor = Executor::new(Arc::clone(&engine));
+    executor
+        .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, val TEXT)")
+        .expect("CREATE TABLE");
+    drop(executor);
+
+    let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+
+    let err = adapter
+        .apply_wal_entry(&seal(&replicated_insert(1, "one", 7, 0)))
+        .expect_err("an entry with no ordering key must be refused");
+    assert!(
+        !matches!(err, SyncError::Equivocation { .. }),
+        "the refusal is the entry's own cause, got {err:?}"
+    );
+
+    let store = engine.get_version_store("users").expect("the users table");
+    assert_eq!(
+        store.row_count(),
+        0,
+        "the reader holds nothing an unkeyed entry wrote"
+    );
+}
+
+// ── L2-T17: the relay's own writer space has no holes ────────────────
+
+#[test]
+fn l2_t17_a_node_that_writes_and_relays_has_no_holes_in_its_own_space() {
+    // A node that writes its own rows **and** relays a peer's entries holds
+    // two kinds of entry in one log. The file's LSN counts both, but the
+    // writer's number space counts only the writer's own writes: a hole in
+    // that space, where a relayed entry took a slot, is a gap that is not a
+    // gap, and a reader of that space would wait for an entry that is never
+    // coming.
+    //
+    // See RFC-0978 §The requirements, R10 and R14.
+    let (engine, _tmp, _) = make_persistent_engine("writing_relay");
+    let engine = Arc::new(engine);
+    let executor = Executor::new(Arc::clone(&engine));
+    executor
+        .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, val TEXT)")
+        .expect("CREATE TABLE");
+    executor
+        .execute("INSERT INTO users VALUES (1, 'mine')")
+        .expect("INSERT");
+    drop(executor);
+
+    let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+
+    // A peer's entry, relayed into this node's log.
+    adapter
+        .apply_wal_entry(&seal(&replicated_insert(9, "theirs", 7, 5)))
+        .expect("the peer's entry must be applied");
+
+    // The node's own second write.
+    let executor = Executor::new(Arc::clone(&engine));
+    executor
+        .execute("INSERT INTO users VALUES (2, 'also mine')")
+        .expect("INSERT");
+    drop(executor);
+
+    // The node's own writer space: the writer you are is epoch zero.
+    let own_epoch = adapter
+        .read_wal_range(0, 1, 1)
+        .expect("the node serves its own writer")
+        .writer_epoch;
+    assert_ne!(own_epoch, 0, "the node has a writer of its own");
+
+    let range = adapter
+        .read_wal_range_with_gaps(own_epoch, 1, 2)
+        .expect("the node serves its own writer's range");
+    assert!(
+        range.gaps.is_empty(),
+        "the writer's own number space has no holes, got {:?}",
+        range.gaps
+    );
+    assert_eq!(
+        range.entries.len(),
+        2,
+        "both of the writer's own entries are served"
+    );
+}
