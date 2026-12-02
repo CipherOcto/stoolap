@@ -908,3 +908,66 @@ fn l2_t17_a_node_that_writes_and_relays_has_no_holes_in_its_own_space() {
         "both of the writer's own entries are served"
     );
 }
+
+// ── L2-T18: the writer's position survives a restart ──────────────────
+
+#[test]
+fn l2_t18_the_writers_position_survives_a_restart() {
+    // The writer's position is recovered from the log, because the log is
+    // the record. A restart that resumed at zero would hand out a position
+    // the writer has already used, and a reader would see two different
+    // entries at one position: an equivocation, caused by nothing but a
+    // restart.
+    //
+    // See RFC-0978 §The requirements, R10, R14 and R20.
+    let tmp = TempDir::new().expect("create temp dir");
+    let db_path = tmp.path().join("restarting.db");
+    let config = Config::with_path(db_path.to_string_lossy().into_owned());
+
+    // The first run: two writes.
+    {
+        let engine = MVCCEngine::new(config.clone());
+        engine.open_engine().expect("open engine");
+        let executor = Executor::new(Arc::new(engine));
+        executor
+            .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, val TEXT)")
+            .expect("CREATE TABLE");
+        executor
+            .execute("INSERT INTO users VALUES (1, 'one')")
+            .expect("INSERT");
+        executor
+            .execute("INSERT INTO users VALUES (2, 'two')")
+            .expect("INSERT");
+    }
+
+    // The second run: one more write, and the writer's space must be whole.
+    {
+        let engine = MVCCEngine::new(config);
+        engine.open_engine().expect("open engine");
+        let executor = Executor::new(Arc::new(engine));
+        executor
+            .execute("INSERT INTO users VALUES (3, 'three')")
+            .expect("INSERT");
+    }
+
+    // And the writer's own range has no hole and no reuse: the same file,
+    // opened a third time.
+    let engine = Arc::new({
+        let engine = MVCCEngine::new(Config::with_path(db_path.to_string_lossy().into_owned()));
+        engine.open_engine().expect("open engine");
+        engine
+    });
+    let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+    let own_epoch = adapter
+        .read_wal_range(0, 1, 1)
+        .expect("the node serves its own writer")
+        .writer_epoch;
+    let range = adapter
+        .read_wal_range_with_gaps(own_epoch, 1, 1)
+        .expect("the node serves its own writer's range");
+    assert!(
+        range.gaps.is_empty(),
+        "the writer's own number space has no holes, got {:?}",
+        range.gaps
+    );
+}

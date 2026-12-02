@@ -3177,7 +3177,8 @@ fn find_max_own_writer_lsn(path: &Path, writer_epoch: u64) -> u64 {
     };
 
     let mut max_lsn: u64 = 0;
-    let mut header_buf = [0u8; 48];
+    let mut header_buf = [0u8; 32];
+    let mut extension = [0u8; 16];
 
     while let Ok(()) = file.read_exact(&mut header_buf) {
         let magic = u32::from_le_bytes(header_buf[0..4].try_into().unwrap());
@@ -3188,14 +3189,36 @@ fn find_max_own_writer_lsn(path: &Path, writer_epoch: u64) -> u64 {
         let header_size = u16::from_le_bytes(header_buf[6..8].try_into().unwrap()) as usize;
         let entry_size = u32::from_le_bytes(header_buf[24..28].try_into().unwrap()) as usize;
 
-        // The writer's key sits in the header's extension: the epoch at
-        // 32..40 and the writer's position at 40..48.
-        if header_size >= 48 {
-            let epoch = u64::from_le_bytes(header_buf[32..40].try_into().unwrap());
-            if epoch == writer_epoch {
-                let writer_lsn = u64::from_le_bytes(header_buf[40..48].try_into().unwrap());
-                if writer_lsn > max_lsn {
-                    max_lsn = writer_lsn;
+        // The header's extension carries the writer's key: the epoch and
+        // the writer's position. A header that is too short to carry them
+        // is a header from before the writer's key existed, and it has no
+        // position to recover.
+        let extension_size = header_size.saturating_sub(32);
+        if extension_size > 0 {
+            let mut read = 0;
+            while read < extension_size {
+                let want = (extension_size - read).min(extension.len());
+                match file.read_exact(&mut extension[..want]) {
+                    Ok(()) => read += want,
+                    Err(_) => return max_lsn,
+                }
+            }
+            if extension_size >= 16 {
+                let epoch = u64::from_le_bytes(extension[0..8].try_into().unwrap());
+                if epoch == writer_epoch {
+                    let writer_lsn = u64::from_le_bytes(extension[8..16].try_into().unwrap());
+                    if writer_lsn > max_lsn {
+                        max_lsn = writer_lsn;
+                    }
+                }
+            }
+            if extension_size > extension.len() {
+                // The rest of the extension is skipped with the entry.
+                if file
+                    .seek(SeekFrom::Current((extension_size - extension.len()) as i64))
+                    .is_err()
+                {
+                    break;
                 }
             }
         }
