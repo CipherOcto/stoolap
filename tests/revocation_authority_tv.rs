@@ -79,9 +79,11 @@ fn a_row_carrying_the_fixture_is_accepted() {
 fn a_row_carrying_a_tampered_authority_is_refused() {
     let schema = revocations_schema();
     let mut bytes = committed_fixture();
-    // The capability being revoked is the first field. Changing it changes the
-    // signed bytes, so the signature no longer covers them.
-    bytes[0] ^= 0xff;
+    // The capability being revoked is the first field's value. Its bytes
+    // start after the field id and the length prefix, so the tamper lands on
+    // the hash itself and not on the encoding around it: changing it changes
+    // the signed bytes, so the signature no longer covers them.
+    bytes[8] ^= 0xff;
     let row = Row::from_values(vec![Value::blob(vec![7u8; 32]), Value::blob(bytes)]);
     let err = verify_row_authority(&schema, &row, "revocations")
         .expect_err("a tampered authority must be refused, not accepted");
