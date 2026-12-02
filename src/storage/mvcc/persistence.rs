@@ -1157,7 +1157,6 @@ fn deserialize_row_values(data: &[u8], pos: &mut usize) -> Result<Vec<Value>> {
     let value_count = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap()) as usize;
     *pos += 4;
 
-    let mut values = Vec::with_capacity(value_count);
     // The count is a **claim**, not a fact: the bytes are the fact. A
     // payload that claims more values than the payload can hold is refused
     // **before** the allocation, because the allocation is the denial of
@@ -1168,6 +1167,7 @@ fn deserialize_row_values(data: &[u8], pos: &mut usize) -> Result<Vec<Value>> {
     if value_count > data.len().saturating_sub(*pos) / 4 {
         return Err(Error::internal("value count exceeds the payload"));
     }
+    let mut values = Vec::with_capacity(value_count);
 
     for _ in 0..value_count {
         if *pos + 4 > data.len() {
@@ -1217,7 +1217,6 @@ fn deserialize_row_version_v1(data: &[u8]) -> Result<RowVersion> {
     let value_count = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
     pos += 4;
 
-    let mut values = Vec::with_capacity(value_count);
     // The count is a **claim**, not a fact: the bytes are the fact. A
     // payload that claims more values than the payload can hold is refused
     // **before** the allocation, because the allocation is the denial of
@@ -1228,6 +1227,7 @@ fn deserialize_row_version_v1(data: &[u8]) -> Result<RowVersion> {
     if value_count > data.len().saturating_sub(pos) / 4 {
         return Err(Error::internal("value count exceeds the payload"));
     }
+    let mut values = Vec::with_capacity(value_count);
 
     for _ in 0..value_count {
         if pos + 4 > data.len() {
@@ -1294,7 +1294,6 @@ fn deserialize_row_version_v3(data: &[u8]) -> Result<RowVersion> {
     let value_count = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
     pos += 4;
 
-    let mut values = Vec::with_capacity(value_count);
     // The count is a **claim**, not a fact: the bytes are the fact. A
     // payload that claims more values than the payload can hold is refused
     // **before** the allocation, because the allocation is the denial of
@@ -1305,6 +1304,7 @@ fn deserialize_row_version_v3(data: &[u8]) -> Result<RowVersion> {
     if value_count > data.len().saturating_sub(pos) / 4 {
         return Err(Error::internal("value count exceeds the payload"));
     }
+    let mut values = Vec::with_capacity(value_count);
 
     for _ in 0..value_count {
         if pos + 4 > data.len() {
@@ -1361,7 +1361,6 @@ fn deserialize_row_version_v2(data: &[u8]) -> Result<RowVersion> {
     let value_count = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
     pos += 4;
 
-    let mut values = Vec::with_capacity(value_count);
     // The count is a **claim**, not a fact: the bytes are the fact. A
     // payload that claims more values than the payload can hold is refused
     // **before** the allocation, because the allocation is the denial of
@@ -1372,6 +1371,7 @@ fn deserialize_row_version_v2(data: &[u8]) -> Result<RowVersion> {
     if value_count > data.len().saturating_sub(pos) / 4 {
         return Err(Error::internal("value count exceeds the payload"));
     }
+    let mut values = Vec::with_capacity(value_count);
 
     for _ in 0..value_count {
         if pos + 4 > data.len() {
