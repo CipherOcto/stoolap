@@ -684,6 +684,16 @@ impl PersistenceManager {
         self.wal.as_ref().map(|w| w.current_lsn()).unwrap_or(0)
     }
 
+    /// This node's own position in **its own** writer's number space.
+    ///
+    /// This is the number space this node's own entries are numbered in. It
+    /// is not the file's LSN, which counts the entries this node relays too.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R14.
+    pub fn own_writer_lsn(&self) -> Option<u64> {
+        self.wal.as_ref().map(|w| w.own_writer_lsn())
+    }
+
     /// Truncate WAL to remove entries up to the given LSN
     ///
     /// This is used after a successful snapshot to reclaim disk space.

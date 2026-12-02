@@ -77,6 +77,12 @@ pub struct AppliedKeys {
     /// epoch. A non-empty set means the reader does **not** hold the writer's
     /// state at its watermark.
     missing: BTreeMap<u64, BTreeSet<u64>>,
+    /// The **cut** a snapshot installed, per writer epoch.
+    ///
+    /// A cut is a run's floor that does not move: the snapshot carries
+    /// everything up to the cut, so an entry below it is a duplicate of
+    /// something the reader already holds, and never a hole.
+    cuts: BTreeMap<u64, u64>,
     /// The digest of the entry applied at each writer key, per writer epoch.
     ///
     /// One writer has one entry at each position in its order. Two entries at
@@ -108,6 +114,43 @@ impl AppliedKeys {
 
         let contiguous = self.contiguous.get(&epoch).copied().unwrap_or(0);
         let highest = self.highest.get(&epoch).copied().unwrap_or(0);
+
+        // A key **at or below a cut** is carried by the snapshot, and it is
+        // not a hole: the reader holds it already. A cut is a floor that does
+        // not move.
+        //
+        // See RFC-0978 §The requirements, R13.
+        if let Some(cut) = self.cuts.get(&epoch).copied() {
+            if lsn <= cut {
+                return KeyOutcome::Replay;
+            }
+        }
+
+        // A key **below** the base opens the run lower than the reader
+        // thought. The reader opened the run at the first key it saw, and a
+        // key that arrives below it says the run started earlier: the keys
+        // between are a hole the reader did not know it had.
+        //
+        // The watermark drops below the hole. The reader does not hold the
+        // writer's state above a hole it has just discovered, and saying so
+        // is the honest answer: the peer asks for the missing keys again,
+        // and the reader does not claim a completeness it does not have.
+        //
+        // See RFC-0978 §The requirements, R10 and R17.
+        let base = self.base.get(&epoch).copied().unwrap_or(0);
+        if lsn < base {
+            if lsn == 0 {
+                // Zero is not a position in a writer's order.
+                return KeyOutcome::Gap;
+            }
+            self.base.insert(epoch, lsn);
+            self.contiguous.insert(epoch, lsn - 1);
+            let missing = self.missing.entry(epoch).or_default();
+            for key in (lsn + 1)..base {
+                missing.insert(key);
+            }
+            return KeyOutcome::Gap;
+        }
 
         if lsn <= contiguous {
             // At or below the watermark: already applied. A replay.
@@ -177,6 +220,9 @@ impl AppliedKeys {
         self.contiguous.insert(epoch, cut);
         self.highest.insert(epoch, cut);
         self.missing.entry(epoch).or_default().clear();
+        // The cut is the run's floor, and it does not move: the snapshot
+        // carries everything up to it.
+        self.cuts.insert(epoch, cut);
     }
 
     /// The key the applied run opens at for a writer.
@@ -238,6 +284,47 @@ impl AppliedKeys {
             .get(&epoch)
             .and_then(|at| at.get(&lsn))
             .is_some_and(|recorded| recorded != digest)
+    }
+
+    /// Claim a writer position for an entry.
+    ///
+    /// The claim and the check are **one** step: the position is read and
+    /// taken under the same lock. A check that reads the position and a
+    /// record that takes it are two steps, and two entries at one position
+    /// that arrive at the same time both pass the check — the equivocation
+    /// goes unseen, and the second entry's record overwrites the first.
+    ///
+    /// `false` means the position is already held by a **different** entry:
+    /// the writer said two different things about one place in its own log,
+    /// and the second one is refused.
+    ///
+    /// The same entry sent twice has the same digest, and the claim is
+    /// simply taken again.
+    ///
+    /// See RFC-0978 §The requirements, R20.
+    pub fn claim_entry(&mut self, epoch: u64, lsn: u64, digest: [u8; 32]) -> bool {
+        if let Some(recorded) = self.entries.get(&epoch).and_then(|at| at.get(&lsn)) {
+            if *recorded != digest {
+                return false;
+            }
+        }
+        self.record_entry(epoch, lsn, digest);
+        true
+    }
+
+    /// Give a claimed position back.
+    ///
+    /// The claim is made **before** the apply, so a failed apply must give
+    /// the position back: the reader does not hold that entry, and an entry
+    /// that arrives later at that position is not an equivocation.
+    ///
+    /// See RFC-0978 §The requirements, R20.
+    pub fn forget_entry(&mut self, epoch: u64, lsn: u64, digest: [u8; 32]) {
+        if let Some(at) = self.entries.get_mut(&epoch) {
+            if at.get(&lsn) == Some(&digest) {
+                at.remove(&lsn);
+            }
+        }
     }
 
     /// Record the entry applied at this writer position.
@@ -454,6 +541,47 @@ mod tests {
         assert!(!keys.equivocated(2, 5, &[9u8; 32]));
         // Another position of the same writer.
         assert!(!keys.equivocated(1, 6, &[9u8; 32]));
+    }
+
+    #[test]
+    fn a_key_below_the_base_opens_the_run_lower_and_names_the_hole() {
+        // The reader opened the run at the first key it saw, and a key
+        // arrives below it: the run started earlier, and the keys between
+        // are a hole the reader did not know it had.
+        //
+        // The watermark drops below the hole: the reader does not hold the
+        // writer's state above a hole it has just discovered.
+        let mut keys = AppliedKeys::default();
+        keys.observe(1, 10);
+        assert_eq!(keys.watermark(1), 10);
+        assert!(keys.is_contiguous(1));
+
+        // The key below the base arrives.
+        assert_eq!(keys.observe(1, 7), KeyOutcome::Gap);
+        assert_eq!(keys.base(1), Some(7), "the run opens lower");
+        assert_eq!(keys.watermark(1), 6, "the watermark drops below the hole");
+        assert_eq!(keys.missing(1), vec![8, 9]);
+        assert!(!keys.is_contiguous(1), "the hold of the state is torn");
+
+        // And the hole closes: the watermark climbs back over the run.
+        keys.observe(1, 8);
+        keys.observe(1, 9);
+        assert_eq!(keys.watermark(1), 10);
+        assert!(keys.missing(1).is_empty());
+        assert!(keys.is_contiguous(1));
+    }
+
+    #[test]
+    fn a_key_at_or_below_a_cut_is_a_replay_and_never_a_hole() {
+        // The snapshot carries everything up to the cut, so an entry below
+        // it is a duplicate of something the reader already holds.
+        let mut keys = AppliedKeys::default();
+        keys.install_cut(1, 100);
+        assert_eq!(keys.observe(1, 50), KeyOutcome::Replay);
+        assert_eq!(keys.base(1), Some(100), "the cut is the run's floor");
+        assert_eq!(keys.watermark(1), 100);
+        assert!(keys.missing(1).is_empty());
+        assert!(keys.is_contiguous(1));
     }
 
     #[test]

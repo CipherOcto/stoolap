@@ -759,6 +759,18 @@ pub struct VersionStore {
     ///
     /// See RFC-0978 §The requirements, R1.
     key_index_stale: AtomicBool,
+    /// The store's **replicated apply** lock.
+    ///
+    /// The replicated apply finds the row, chooses its number and installs
+    /// its version. Those three steps are **one** step: two applies that
+    /// arrive at the same time must not both find the row missing, each
+    /// choose a number of its own, and each install — two rows under one
+    /// key, and the reader's state decided by which apply ran last.
+    ///
+    /// The lock is per table, and it is held for the row-level work only.
+    ///
+    /// See RFC-0978 §The requirements, R1, R3 and R6.
+    replicated_apply: parking_lot::Mutex<()>,
 }
 
 impl VersionStore {
@@ -796,6 +808,7 @@ impl VersionStore {
             committed_row_count: AtomicUsize::new(0),
             key_index: RwLock::new(KeyIndex::default()),
             key_index_stale: AtomicBool::new(false),
+            replicated_apply: parking_lot::Mutex::new(()),
         }
     }
 
@@ -825,6 +838,7 @@ impl VersionStore {
             committed_row_count: AtomicUsize::new(0),
             key_index: RwLock::new(KeyIndex::default()),
             key_index_stale: AtomicBool::new(false),
+            replicated_apply: parking_lot::Mutex::new(()),
         }
     }
 
@@ -933,8 +947,20 @@ impl VersionStore {
     ///
     /// See RFC-0978 §The requirements, R1.
     pub fn row_at_row_key(&self, row: &Row) -> Option<i64> {
-        let schema = self.schema.read();
-        let values = key_values_of(&schema, row)?;
+        // The schema is read, the key is taken, and the schema is **released**
+        // before the lookup.
+        //
+        // The lookup may rebuild the key index, and the rebuild reads the
+        // schema again. A nested read of the same lock is a deadlock waiting
+        // for a schema change: the read that is already held blocks the
+        // writer that is waiting for it, and the writer is what the rebuild
+        // needs.
+        //
+        // See RFC-0978 §The requirements, R1.
+        let values = {
+            let schema = self.schema.read();
+            key_values_of(&schema, row)?
+        };
         self.row_at_key(&values)
     }
 
@@ -5284,6 +5310,94 @@ impl VersionStore {
         holds_one
     }
 
+    /// The store's **replicated apply** guard.
+    ///
+    /// The guard is held for the whole of a replicated apply's row-level
+    /// work: the row is found, its number is chosen and its version is
+    /// installed. Two applies that arrive at the same time must not both do
+    /// that work at once.
+    ///
+    /// See RFC-0978 §The requirements, R1, R3 and R6.
+    pub fn replicated_apply_guard(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.replicated_apply.lock()
+    }
+
+    /// Whether the row at `row_id` is a **live** row a peer wrote.
+    ///
+    /// A row a peer wrote is the reader's to hold, but it is not the
+    /// reader's own: the reader may not replace it with a row of its own
+    /// without saying so, and the question is asked at the **commit**, where
+    /// the reader's write is about to land.
+    ///
+    /// The row's visibility is not the question: a row a peer wrote whose
+    /// transaction this node never registered can be invisible to the local
+    /// transactions, and a local commit that cannot see it would replace it
+    /// all the same.
+    ///
+    /// See RFC-0978 §The requirements, R12.
+    pub fn holds_live_replicated_row(&self, row_id: i64) -> bool {
+        let versions = self.versions.read();
+        matches!(
+            versions.get(row_id),
+            Some(chain)
+                if chain.version.origin == RowOrigin::Replicated && !chain.version.is_deleted()
+        )
+    }
+
+    /// Whether the row at `row_id` is one **the reader wrote**, deleted or
+    /// not.
+    ///
+    /// A tombstone the reader wrote is a fact of the reader's own: it says
+    /// the row is gone, and a peer's write may not take its place — not even
+    /// by bringing the row back.
+    ///
+    /// This is the question the **insert** path asks. The delete path asks a
+    /// different one — a delete of a row that is already gone removes nothing,
+    /// so a deleted row is not a row the reader still holds.
+    ///
+    /// See RFC-0978 §The requirements, R12.
+    pub fn holds_reader_own_row(&self, row_id: i64) -> bool {
+        let versions = self.versions.read();
+        matches!(
+            versions.get(row_id),
+            Some(chain) if chain.version.origin == RowOrigin::Local
+        )
+    }
+
+    /// Whether the reader holds **anything** at `row_id`.
+    ///
+    /// A deleted row still holds its number: the tombstone is a fact about
+    /// that number, and a row installed under it would take the tombstone's
+    /// place.
+    ///
+    /// See RFC-0978 §The requirements, R1.
+    pub fn row_id_is_taken(&self, row_id: i64) -> bool {
+        self.versions.read().contains_key(row_id)
+    }
+
+    /// A row number the reader may install under, from the reader's own
+    /// counter.
+    ///
+    /// The counter hands out the reader's own numbers, and the reader never
+    /// installs a row under a number it already gave to something else: a
+    /// number is a place in the reader's table, and two rows under one number
+    /// are one row with two histories.
+    ///
+    /// `None` means the counter walked a thousand occupied numbers without
+    /// finding a free one. That is not a state the reader should be in, and
+    /// guessing past it would take a number that is in use.
+    ///
+    /// See RFC-0978 §The requirements, R1.
+    pub fn allocate_free_row_id(&self) -> Option<i64> {
+        for _ in 0..1024 {
+            let candidate = self.get_next_auto_increment_id();
+            if !self.row_id_is_taken(candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     /// Whether the row already holds this content.
     ///
     /// The content is the post-image: the row's values, or the fact that the
@@ -7136,6 +7250,27 @@ impl TransactionVersionStore {
                 {
                     return Err(Error::internal(format!(
                         "write conflict: row {} was inserted by another transaction",
+                        row_id
+                    )));
+                }
+
+                // The row may also be there and **invisible** to this
+                // transaction: a row a peer wrote, whose transaction this
+                // node never registered, is not visible to the local
+                // transactions, and the check above would not see it.
+                //
+                // The transaction saw no row at this number, and there is one
+                // now — a row a peer wrote, and a row the peer was told the
+                // reader holds. Committing over it would replace it with the
+                // reader's own row and lose the peer's fact without a word.
+                //
+                // So the commit is a conflict, and it says so.
+                //
+                // See RFC-0978 §The requirements, R12.
+                if self.parent_store.holds_live_replicated_row(row_id) {
+                    return Err(Error::internal(format!(
+                        "write conflict: row {} was written by a peer, and this \
+                         transaction may not replace it",
                         row_id
                     )));
                 }

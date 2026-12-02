@@ -1302,6 +1302,23 @@ impl MVCCEngine {
                     }
                 };
 
+                // The **replicated apply** holds the store's apply lock from
+                // here to the end of the arm: the row is found, its number is
+                // chosen and its version is installed, and those three steps
+                // are one step.
+                //
+                // Two applies that arrive at the same time must not both find
+                // the row missing, each choose a number of its own and each
+                // install. That would leave two rows under one key, and the
+                // reader's state decided by which apply ran last.
+                //
+                // See RFC-0978 §The requirements, R1, R3 and R6.
+                let _replicated_apply_guard = if mode == ApplyMode::Replicated {
+                    Some(store.replicated_apply_guard())
+                } else {
+                    None
+                };
+
                 // The values are mapped onto the reader's own catalog **by
                 // name**. The entry carries the names and the reader has the
                 // catalog, and mapping the values positionally would be
@@ -1353,7 +1370,25 @@ impl MVCCEngine {
                 //
                 // See RFC-0978 §The requirements, R1 and R6.
                 let target_row_id = match store.row_at_row_key(&row_version.data) {
-                    Some(row_id) => row_id,
+                    Some(row_id) => {
+                        // The key names a row the reader holds. If the reader
+                        // wrote that row, the row is the reader's own, and a
+                        // peer's write may not replace it: two writers wrote
+                        // one key, and the reader refuses and reports rather
+                        // than letting the peer's row take the reader's fact.
+                        //
+                        // See RFC-0978 §The requirements, R12.
+                        if mode == ApplyMode::Replicated && store.holds_reader_own_row(row_id) {
+                            return Err(Error::WalEntryKeyConflict {
+                                table: table_name,
+                                detail: format!(
+                                    "the key names a row this reader wrote (row {row_id}), and a \
+                                     peer's write may not replace it"
+                                ),
+                            });
+                        }
+                        row_id
+                    }
                     None => {
                         if mode == ApplyMode::Replicated {
                             // A row the reader does not have yet gets a
@@ -1370,15 +1405,51 @@ impl MVCCEngine {
                             // itself. Two rows, one number, and the peer's
                             // row wins.
                             //
-                            // See RFC-0978 section The requirements, R1.
+                            // The number the primary key gives is the
+                            // reader's own row id only when the reader does
+                            // not already use it. When it does, the row that
+                            // is there is the reader's own, and the peer's
+                            // row takes a number from the reader's counter
+                            // instead: a number nobody holds.
+                            //
+                            // See RFC-0978 section The requirements, R1 and R12.
                             let schema = store.schema().clone();
                             let key_id = schema
                                 .pk_column_index()
                                 .and_then(|idx| row_version.data.get(idx))
                                 .and_then(|value| value.as_int64());
-                            match key_id {
+                            let preferred = match key_id {
                                 Some(id) => id,
                                 None => store.get_next_auto_increment_id(),
+                            };
+                            if store.row_id_is_taken(preferred) {
+                                if store.holds_reader_own_row(preferred) {
+                                    return Err(Error::WalEntryKeyConflict {
+                                        table: table_name,
+                                        detail: format!(
+                                            "the row this reader wrote holds the number \
+                                             {preferred}, and a peer's row may not take its \
+                                             place"
+                                        ),
+                                    });
+                                }
+                                match store.allocate_free_row_id() {
+                                    Some(id) => id,
+                                    None => {
+                                        return Err(Error::WalEntryDecode {
+                                            table: table_name,
+                                            detail: "the reader cannot find a free row number \
+                                                     for the peer's row"
+                                                .to_string(),
+                                        });
+                                    }
+                                }
+                            } else {
+                                // The counter is kept ahead of the number the
+                                // reader used, the way the reader's own insert
+                                // keeps it ahead of a primary key's value.
+                                store.set_auto_increment_counter(preferred);
+                                preferred
                             }
                         } else {
                             entry.row_id
@@ -1562,6 +1633,14 @@ impl MVCCEngine {
                 match self.get_version_store(&table_name) {
                     Ok(store) => {
                         if mode == ApplyMode::Replicated {
+                            // The **replicated apply** holds the store's apply
+                            // lock from here to the end of the arm: the row
+                            // is found and its tombstone is installed, and
+                            // those two steps are one step.
+                            //
+                            // See RFC-0978 §The requirements, R1, R3 and R6.
+                            let _replicated_apply_guard = store.replicated_apply_guard();
+
                             // The row is addressed by its **key**, not by the
                             // entry's row id.
                             //
@@ -1587,6 +1666,27 @@ impl MVCCEngine {
                             // a number the reader never chose.
                             //
                             // See RFC-0978 section The requirements, R1 and R6.
+                            // An **append-only** table refuses the delete
+                            // outright: its rows are only ever inserted,
+                            // and no peer's delete may clear one.
+                            //
+                            // The refusal comes before the addressing,
+                            // because it does not depend on it: the table's
+                            // kind is a property of the schema, and a peer
+                            // cannot make an append-only table's rows
+                            // deletable by addressing them well.
+                            //
+                            // See RFC-0978 §The requirements, R12.
+                            if store.schema().kind == TableKind::AppendOnly {
+                                return Err(Error::WalEntryDestructiveRefused {
+                                    table: table_name,
+                                    operation: "Delete".to_string(),
+                                    detail: "the table is append-only, and a replicated delete \
+                                             may not remove a row from it"
+                                        .to_string(),
+                                });
+                            }
+
                             let target_row_id = match deserialize_row_payload(&entry.data) {
                                 Ok(decoded) => match decoded.column_names {
                                     Some(ref names) => {
@@ -1647,21 +1747,6 @@ impl MVCCEngine {
                                     });
                                 }
                             };
-
-                            // An **append-only** table refuses the delete
-                            // outright: its rows are only ever inserted,
-                            // and no peer's delete may clear one.
-                            //
-                            // See RFC-0978 §The requirements, R12.
-                            if store.schema().kind == TableKind::AppendOnly {
-                                return Err(Error::WalEntryDestructiveRefused {
-                                    table: table_name,
-                                    operation: "Delete".to_string(),
-                                    detail: "the table is append-only, and a replicated delete \
-                                             may not remove a row from it"
-                                        .to_string(),
-                                });
-                            }
 
                             // The reader's own rows are **not** the peer's to
                             // remove. A peer that sends a delete for a row
@@ -2034,7 +2119,8 @@ impl MVCCEngine {
         }
     }
 
-    /// Refuse an entry that contradicts one the reader already applied.
+    /// Claim the writer position an entry sits at, and refuse an entry that
+    /// contradicts one the reader already applied.
     ///
     /// One writer has one entry at each position in its order. Two different
     /// entries at one position are an **equivocation**: the writer said two
@@ -2048,14 +2134,17 @@ impl MVCCEngine {
     /// them in opposite orders would hold different states of the same
     /// writer.
     ///
-    /// The check comes **before** the apply, and not after it: an entry that
-    /// is an equivocation must never reach the state at all.
+    /// The check and the claim are **one** step, and the claim is made
+    /// **before** the apply: a check that reads the position and a record
+    /// that takes it are two steps, and two entries at one position that
+    /// arrive at the same time both pass the check — the equivocation goes
+    /// unseen and the reader's state depends on which one arrived last.
     ///
     /// An entry with no writer key has no position, and two entries with no
     /// position are not two entries at one position.
     ///
     /// See RFC-0978 §The requirements, R20.
-    fn refuse_equivocation(
+    fn claim_writer_position(
         &self,
         entry: &crate::storage::mvcc::wal_manager::WALEntry,
         digest: &[u8; 32],
@@ -2063,11 +2152,11 @@ impl MVCCEngine {
         if entry.writer_lsn == 0 {
             return Ok(());
         }
-        let equivocated = {
-            let keys = self.applied_keys.lock().unwrap();
-            keys.equivocated(entry.writer_epoch, entry.writer_lsn, digest)
+        let claimed = {
+            let mut keys = self.applied_keys.lock().unwrap();
+            keys.claim_entry(entry.writer_epoch, entry.writer_lsn, *digest)
         };
-        if equivocated {
+        if !claimed {
             tracing::error!(
                 writer_epoch = entry.writer_epoch,
                 writer_lsn = entry.writer_lsn,
@@ -2083,23 +2172,22 @@ impl MVCCEngine {
         Ok(())
     }
 
-    /// Record the entry the reader has just applied, so a second and
-    /// different entry at the same writer position can be recognised.
+    /// Give a claimed writer position back.
     ///
-    /// The record is made **after** the apply succeeded: an entry that was
-    /// refused is not one the reader holds, so there is nothing to contradict.
+    /// The apply failed, so the reader does not hold that entry, and the
+    /// position is free for the entry that really sits at it.
     ///
     /// See RFC-0978 §The requirements, R20.
-    fn record_applied_entry(
+    fn release_writer_position(
         &self,
         entry: &crate::storage::mvcc::wal_manager::WALEntry,
-        digest: [u8; 32],
+        digest: &[u8; 32],
     ) {
         if entry.writer_lsn == 0 {
             return;
         }
         let mut keys = self.applied_keys.lock().unwrap();
-        keys.record_entry(entry.writer_epoch, entry.writer_lsn, digest);
+        keys.forget_entry(entry.writer_epoch, entry.writer_lsn, *digest);
     }
 
     /// Deserialize a schema from binary format (WAL format)
@@ -4810,16 +4898,16 @@ impl MVCCEngine {
         //
         // See RFC-0978 §The requirements, R20.
         let digest = crate::storage::mvcc::wal_manager::entry_content_identity(&wal_entry);
-        self.refuse_equivocation(&wal_entry, &digest)
+        self.claim_writer_position(&wal_entry, &digest)
             .map_err(ApplyWalEntryError::Apply)?;
 
-        self.apply_wal_entry_mode(wal_entry.clone(), ApplyMode::Replicated)
-            .map_err(ApplyWalEntryError::Apply)?;
-
-        // The entry is applied, so the reader now holds it: a later entry at
-        // the same writer position that differs from this one is an
-        // equivocation.
-        self.record_applied_entry(&wal_entry, digest);
+        if let Err(e) = self.apply_wal_entry_mode(wal_entry.clone(), ApplyMode::Replicated) {
+            // The apply failed, so the reader does not hold that entry: the
+            // position is given back, and the entry that really sits at it
+            // is not an equivocation.
+            self.release_writer_position(&wal_entry, &digest);
+            return Err(ApplyWalEntryError::Apply(e));
+        }
 
         // The watermark advances only when the apply is the whole of the
         // durability story. With a log enabled, this path does not write the
@@ -4898,20 +4986,20 @@ impl MVCCEngine {
         //
         // See RFC-0978 §The requirements, R20.
         let digest = crate::storage::mvcc::wal_manager::entry_content_identity(&wal_entry);
-        self.refuse_equivocation(&wal_entry, &digest)
+        self.claim_writer_position(&wal_entry, &digest)
             .map_err(ApplyWalEntryError::Apply)?;
 
         // Step 1: Apply to in-memory MVCC state (same as apply_wal_entry_bytes)
         //
         // The replicated apply aborts on a failure. A peer that is told an
         // apply succeeded when it did not will never ask for that entry again.
-        self.apply_wal_entry_mode(wal_entry.clone(), ApplyMode::Replicated)
-            .map_err(ApplyWalEntryError::Apply)?;
-
-        // The entry is applied, so the reader now holds it: a later entry at
-        // the same writer position that differs from this one is an
-        // equivocation.
-        self.record_applied_entry(&wal_entry, digest);
+        if let Err(e) = self.apply_wal_entry_mode(wal_entry.clone(), ApplyMode::Replicated) {
+            // The apply failed, so the reader does not hold that entry: the
+            // position is given back, and the entry that really sits at it
+            // is not an equivocation.
+            self.release_writer_position(&wal_entry, &digest);
+            return Err(ApplyWalEntryError::Apply(e));
+        }
 
         // Step 2: Re-enter into local WAL (chain relay support)
         // Only if persistence is enabled. This makes the entry visible to
@@ -5017,11 +5105,15 @@ impl MVCCEngine {
         // sees it — so the node's own writer is not in the window, and it is
         // answered here.
         //
-        // The cut is this node's own LSN, which is the number space its own
-        // entries live in.
+        // The cut is this node's own position in **its own** number space, and
+        // not the file's LSN: the entries this node relays take slots in the
+        // file's LSN space, and a cut in that space would overshoot the
+        // writer's true position.
+        //
+        // See RFC-0978 §The requirements, R10 and R14.
         if writer_epoch != 0 && writer_epoch == self.own_writer_epoch() {
             return Some(HeldWriterState {
-                held_lsn: self.current_wal_lsn(),
+                held_lsn: self.own_writer_lsn(),
                 holds_state: true,
             });
         }
@@ -5104,6 +5196,24 @@ impl MVCCEngine {
             .as_ref()
             .as_ref()
             .and_then(|pm| pm.writer_epoch())
+            .unwrap_or(0)
+    }
+
+    /// This node's own position in **its own** writer's number space.
+    ///
+    /// This is where the node's own entries are, and it is the cut the node
+    /// advertises for its own writer. The file's LSN is a different number:
+    /// it counts the entries the node relays as well, and a cut advertised in
+    /// the file's LSN space would overshoot the writer's true position — the
+    /// peer would resume past the writer's last entry, find a permanent tail
+    /// gap, and never converge.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R14.
+    pub fn own_writer_lsn(&self) -> u64 {
+        self.persistence
+            .as_ref()
+            .as_ref()
+            .and_then(|pm| pm.own_writer_lsn())
             .unwrap_or(0)
     }
 
@@ -5191,7 +5301,7 @@ impl MVCCEngine {
             held.push((
                 own,
                 HeldWriterState {
-                    held_lsn: self.current_wal_lsn(),
+                    held_lsn: self.own_writer_lsn(),
                     holds_state: true,
                 },
             ));
@@ -6841,7 +6951,13 @@ mod tests {
         let data =
             crate::storage::mvcc::persistence::serialize_row_version_with_names(&version, &names)
                 .expect("serialize row version");
-        WALEntry::new(1, table.to_string(), row_id, WALOperationType::Insert, data)
+        let mut entry = WALEntry::new(1, table.to_string(), row_id, WALOperationType::Insert, data);
+        // The entry carries the **writer's key**. A replicated entry
+        // without one cannot be ordered against anything, and the
+        // replicated apply refuses it (RFC-0978 §The requirements, R3).
+        entry.writer_epoch = 7;
+        entry.writer_lsn = 1;
+        entry
     }
 
     /// An engine with one table, `users`, holding one row.
@@ -7063,7 +7179,12 @@ mod tests {
         // it. Refusing it would leave the reader's replicated rows invisible,
         // because the transaction would never be marked committed.
         let engine = engine_with_users();
-        let entry = WALEntry::new(1, String::new(), 0, WALOperationType::Commit, Vec::new());
+        let mut entry = WALEntry::new(1, String::new(), 0, WALOperationType::Commit, Vec::new());
+        // The entry carries the writer's key: a replicated entry without
+        // one cannot be ordered, and the replicated apply refuses it
+        // (RFC-0978 §The requirements, R3).
+        entry.writer_epoch = 7;
+        entry.writer_lsn = 1;
 
         engine
             .apply_wal_entry_mode(entry, ApplyMode::Replicated)
@@ -7083,13 +7204,18 @@ mod tests {
             .column("other", DataType::Text, true, false)
             .build();
         let data = MVCCEngine::serialize_schema(&entry_schema);
-        let entry = WALEntry::new(
+        let mut entry = WALEntry::new(
             1,
             "users".to_string(),
             0,
             WALOperationType::CreateTable,
             data,
         );
+        // The entry carries the writer's key: every entry in a writer's log
+        // carries one, and a replicated entry without one is refused before
+        // it reaches the schema check (RFC-0978 §The requirements, R3).
+        entry.writer_epoch = 7;
+        entry.writer_lsn = 1;
 
         let err = engine
             .apply_wal_entry_mode(entry, ApplyMode::Replicated)
@@ -7216,17 +7342,41 @@ mod tests {
         data.push(data_type.as_u8());
         data.push(if nullable { 1 } else { 0 });
         data.extend_from_slice(&0u16.to_le_bytes());
-        WALEntry::new(1, table.to_string(), 0, WALOperationType::AlterTable, data)
+        let mut entry = WALEntry::new(1, table.to_string(), 0, WALOperationType::AlterTable, data);
+        // The entry carries the writer's key: a replicated entry without
+        // one cannot be ordered, and the replicated apply refuses it
+        // (RFC-0978 §The requirements, R3).
+        entry.writer_epoch = 7;
+        entry.writer_lsn = 1;
+        entry
     }
 
     /// A peer's delete of a row.
-    fn delete_entry(writer_epoch: u64, writer_lsn: u64, row_id: i64) -> WALEntry {
+    ///
+    /// The payload is the row version of the row the delete removes: it
+    /// carries the row's values, and among them the row's key. A replicated
+    /// delete is addressed by the **key** and not by the entry's row id — the
+    /// row id in the entry is the **writer's**, and a delete that fell back
+    /// to it would take out whatever the reader holds at that number.
+    ///
+    /// See RFC-0978 §The requirements, R1 and R6.
+    fn delete_entry(
+        writer_epoch: u64,
+        writer_lsn: u64,
+        row_id: i64,
+        values: Vec<Value>,
+    ) -> WALEntry {
+        let version = RowVersion::new(1, Row::from_values(values));
+        let names: Vec<String> = USERS_COLUMNS.iter().map(|n| n.to_string()).collect();
+        let data =
+            crate::storage::mvcc::persistence::serialize_row_version_with_names(&version, &names)
+                .expect("serialize row version");
         let mut entry = WALEntry::new(
             1,
             "users".to_string(),
             row_id,
             WALOperationType::Delete,
-            Vec::new(),
+            data,
         );
         entry.writer_epoch = writer_epoch;
         entry.writer_lsn = writer_lsn;
@@ -7271,7 +7421,10 @@ mod tests {
         let engine = engine_with_users();
         let store = reader_written_row(&engine, 1);
 
-        let entry = delete_entry(7, 1, 1);
+        // The delete names the row the reader wrote: the payload carries
+        // the row's key, so the reader finds the row it is refusing to
+        // remove.
+        let entry = delete_entry(7, 1, 1, vec![Value::integer(1), Value::text("mine")]);
         let err = engine
             .apply_wal_entry_bytes(&entry.encode())
             .expect_err("the delete must be refused");
@@ -7312,7 +7465,7 @@ mod tests {
             .apply_wal_entry_bytes(&insert.encode())
             .expect("the insert must be applied");
 
-        let entry = delete_entry(7, 2, 1);
+        let entry = delete_entry(7, 2, 1, vec![Value::integer(1), Value::text("a")]);
         engine
             .apply_wal_entry_bytes(&entry.encode())
             .expect("the delete must be applied");
@@ -7409,7 +7562,10 @@ mod tests {
             .expect("the insert must be applied");
 
         for (what, entry) in [
-            ("delete", delete_entry(7, 2, 1)),
+            (
+                "delete",
+                delete_entry(7, 2, 1, vec![Value::integer(1), Value::text("a")]),
+            ),
             ("truncate", truncate_entry(7, 2)),
             ("drop", drop_entry(7, 2)),
         ] {
@@ -7606,7 +7762,11 @@ mod tests {
         );
         let data = crate::storage::mvcc::persistence::serialize_row_version(&version)
             .expect("serialize row version");
-        let entry = WALEntry::new(1, "users".to_string(), 1, WALOperationType::Insert, data);
+        let mut entry = WALEntry::new(1, "users".to_string(), 1, WALOperationType::Insert, data);
+        // The entry carries the writer's key, so that the refusal it gets
+        // is about the **names** and not about the key.
+        entry.writer_epoch = 7;
+        entry.writer_lsn = 1;
 
         let err = engine
             .apply_wal_entry_bytes(&entry.encode())
@@ -7669,13 +7829,19 @@ mod tests {
         let data =
             crate::storage::mvcc::persistence::serialize_row_version_with_names(&version, &names)
                 .expect("serialize row version");
-        WALEntry::new(
+        let mut entry = WALEntry::new(
             1,
             "users".to_string(),
             row_id,
             WALOperationType::Delete,
             data,
-        )
+        );
+        // The entry carries the writer's key: a replicated entry without
+        // one cannot be ordered, and the replicated apply refuses it
+        // (RFC-0978 §The requirements, R3).
+        entry.writer_epoch = 7;
+        entry.writer_lsn = 1;
+        entry
     }
 
     #[test]
@@ -7919,9 +8085,9 @@ mod tests {
         }
         assert_eq!(engine.applied_writer_key(7), 7);
 
-        let mut delete = WALEntry::new(1, "users".to_string(), 1, WALOperationType::Delete, vec![]);
-        delete.writer_epoch = 7;
-        delete.writer_lsn = 1;
+        // The delete carries the row's key, so that the refusal it gets is
+        // about the **ordering** and not about the addressing.
+        let delete = delete_entry(7, 1, 1, vec![Value::integer(1), Value::text("a")]);
         let err = engine
             .apply_wal_entry_bytes(&delete.encode())
             .expect_err("a delete below the watermark must be refused");
@@ -8238,9 +8404,9 @@ mod tests {
             .apply_wal_entry_bytes(&insert.encode())
             .expect("the insert must be applied");
 
-        let mut delete = WALEntry::new(1, "users".to_string(), 1, WALOperationType::Delete, vec![]);
-        delete.writer_epoch = 7;
-        delete.writer_lsn = 3;
+        // The delete carries the row's key, so that the refusal it gets is
+        // about the **ordering** and not about the addressing.
+        let delete = delete_entry(7, 3, 1, vec![Value::integer(1), Value::text("here")]);
         let err = engine
             .apply_wal_entry_bytes(&delete.encode())
             .expect_err("an older delete must not remove a newer row");
@@ -8563,6 +8729,272 @@ mod tests {
             }
             other => panic!("expected a schema drift, got {other:?}"),
         }
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A peer whose row names a key the reader wrote.
+    ///
+    /// The reader wrote the row, so the row is the reader's own, and a
+    /// peer's write may not replace it.
+    ///
+    /// See RFC-0978 §The requirements, R12.
+    #[test]
+    fn a_peers_row_may_not_replace_a_row_the_reader_wrote() {
+        let engine = engine_with_users();
+        let store = reader_written_row(&engine, 1);
+
+        // The peer writes the row the reader wrote: the same key.
+        let entry = keyed_insert_entry(7, 1, 1);
+        let err = engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect_err("a peer's row may not replace the reader's own row");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryKeyConflict { table, .. }) => {
+                assert_eq!(table, "users")
+            }
+            other => panic!("expected a key conflict, got {other:?}"),
+        }
+
+        // The reader's row is still the reader's row.
+        assert!(
+            !store.is_deleted(1),
+            "the row the reader wrote must still be there"
+        );
+        assert_eq!(store.row_origin(1), Some(RowOrigin::Local));
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A peer's row may not take the **number** the reader's own row holds.
+    ///
+    /// The number is the reader's own: the row the reader wrote sits at a
+    /// number the reader chose, and a peer's row that lands there would be
+    /// two rows under one number — one of them the reader's own, and the
+    /// peer's would win.
+    ///
+    /// See RFC-0978 §The requirements, R1 and R12.
+    #[test]
+    fn a_peers_row_may_not_take_the_readers_own_number() {
+        let engine = engine_with_users();
+        let store = engine.get_version_store("users").unwrap();
+
+        // The reader wrote a row that sits at number 3 and holds the key 9.
+        // The row's number and its key are not the same thing: a row can
+        // sit at a number the reader chose for another reason.
+        store.add_version(
+            3,
+            RowVersion::new(
+                1,
+                Row::from_values(vec![Value::integer(9), Value::text("mine")]),
+            ),
+        );
+
+        // The peer's row holds the key 3, and the number it would take is 3.
+        let entry = keyed_insert_entry(7, 1, 3);
+        let err = engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect_err("a peer's row may not take the reader's own number");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryKeyConflict { table, .. }) => {
+                assert_eq!(table, "users")
+            }
+            other => panic!("expected a key conflict, got {other:?}"),
+        }
+
+        assert_eq!(
+            store.row_origin(3),
+            Some(RowOrigin::Local),
+            "the reader's row is still the reader's row"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A peer's row takes a **free** number when the number it would hold
+    /// is a peer's row.
+    ///
+    /// The reader holds a row a peer wrote, at the number the peer's new row
+    /// would take. The reader's row is not the reader's own, so the peer's
+    /// row may not take its place — but the peer's row is a fact, and it is
+    /// held under a number nobody holds.
+    ///
+    /// See RFC-0978 §The requirements, R1.
+    #[test]
+    fn a_peers_row_takes_a_free_number_when_the_number_is_a_peers_row() {
+        let engine = engine_with_users();
+
+        // A row a peer wrote, at number 3, holding the key 9.
+        let first = insert_entry(
+            "users",
+            &USERS_COLUMNS,
+            3,
+            vec![Value::integer(9), Value::text("theirs")],
+        );
+        engine
+            .apply_wal_entry_bytes(&first.encode())
+            .expect("the peer's row must be applied");
+
+        let store = engine.get_version_store("users").unwrap();
+        let peer_row = store.row_at_row_key(&Row::from_values(vec![
+            Value::integer(9),
+            Value::text("theirs"),
+        ]));
+        assert!(peer_row.is_some(), "the peer's row is held");
+
+        // The peer's new row holds the key 3: the number it would take is 3,
+        // and number 3 holds a row.
+        let entry = keyed_insert_entry(7, 2, 3);
+        engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect("the peer's row must be applied under a free number");
+
+        // Two rows, two numbers: the peer's new row did not take the old
+        // one's place.
+        let new_row =
+            store.row_at_row_key(&Row::from_values(vec![Value::integer(3), Value::text("a")]));
+        assert!(new_row.is_some(), "the peer's new row is held");
+        assert_ne!(
+            new_row, peer_row,
+            "the peer's new row must not take the old row's number"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// The node's own cut is in **its own** number space.
+    ///
+    /// The file's LSN counts the entries the node relays as well, and a cut
+    /// advertised in the file's LSN space would overshoot the writer's true
+    /// position: the peer would resume past the writer's last entry, find a
+    /// permanent tail gap, and never converge.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R14.
+    #[test]
+    fn the_own_writers_cut_is_in_its_own_number_space() {
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let db_path = tmp.path().join("own_cut.db");
+        let config =
+            crate::storage::config::Config::with_path(db_path.to_string_lossy().into_owned());
+        let engine = MVCCEngine::new(config);
+        engine.open_engine().unwrap();
+        let schema = SchemaBuilder::new("users")
+            .column("id", DataType::Integer, false, true)
+            .column("name", DataType::Text, true, false)
+            .build();
+        engine.create_table(schema).unwrap();
+
+        let own_epoch = engine.own_writer_epoch();
+        assert_ne!(own_epoch, 0, "a writer's epoch is never zero");
+
+        // A relayed entry of another writer: it takes a slot in the file's
+        // LSN space, and not in this node's own number space.
+        let relayed = keyed_insert_entry(7, 1, 1);
+        engine
+            .apply_wal_entry_relay(&relayed.encode())
+            .expect("the relayed entry must be applied");
+
+        // The node's own writer: the cut it advertises is its own position.
+        let state = engine
+            .held_writer_state(own_epoch)
+            .expect("the node holds its own writer");
+        assert_eq!(
+            state.held_lsn,
+            engine.own_writer_lsn(),
+            "the cut is the node's own position"
+        );
+        assert!(
+            state.held_lsn <= engine.current_wal_lsn(),
+            "the own writer's position is not ahead of the file's LSN"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A local commit may not replace a row a **peer** wrote.
+    ///
+    /// The peer was told the reader holds that row, and a local commit that
+    /// replaced it would lose the peer's fact without a word.
+    ///
+    /// See RFC-0978 §The requirements, R12.
+    #[test]
+    fn a_local_commit_may_not_replace_a_row_a_peer_wrote() {
+        let engine = engine_with_users();
+
+        // The reader writes a row locally. There is no row with this key
+        // yet, so the write is accepted.
+        let mut txn = engine.begin_transaction().expect("a transaction");
+        let mut table = txn.get_table("users").expect("the reader's table");
+        table
+            .insert(Row::from_values(vec![
+                Value::integer(1),
+                Value::text("mine"),
+            ]))
+            .expect("the local write is accepted");
+
+        // Now a peer writes the same key. The peer's transaction is one
+        // this node never registered, so the row is **invisible** to the
+        // local transactions: a local write cannot see it, and a local
+        // commit that could not see it would replace it all the same.
+        let mut entry = keyed_insert_entry(7, 1, 1);
+        entry.txn_id = 1_000_000_000;
+        engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect("the peer's row must be applied");
+
+        let store = engine.get_version_store("users").unwrap();
+        assert_eq!(
+            store.row_origin(1),
+            Some(RowOrigin::Replicated),
+            "the peer's row is the row at the key"
+        );
+
+        // The commit is a conflict: the reader's write may not take the
+        // peer's row.
+        let err = txn
+            .commit()
+            .expect_err("the commit may not take the peer's row");
+        assert!(
+            !err.to_string().is_empty(),
+            "the refusal must say something"
+        );
+
+        // And the peer's row is still the peer's row.
+        assert_eq!(store.row_origin(1), Some(RowOrigin::Replicated));
+
+        engine.close_engine().unwrap();
+    }
+
+    /// Two applies of one key at the same time leave **one** row.
+    ///
+    /// The apply finds the row, chooses its number and installs its version.
+    /// Those three steps are one step: two applies that run at the same time
+    /// must not both find the row missing and each choose a number of its
+    /// own.
+    ///
+    /// See RFC-0978 §The requirements, R1 and R6.
+    #[test]
+    fn two_applies_of_one_key_at_the_same_time_leave_one_row() {
+        let engine = engine_with_users();
+        let engine = std::sync::Arc::new(engine);
+
+        let mut handles = Vec::new();
+        for lsn in 1..=4u64 {
+            let engine = engine.clone();
+            handles.push(std::thread::spawn(move || {
+                let entry = keyed_insert_entry(7, lsn, 1);
+                let _ = engine.apply_wal_entry_bytes(&entry.encode());
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("the thread must not panic");
+        }
+
+        let store = engine.get_version_store("users").unwrap();
+        let row = store
+            .row_at_row_key(&Row::from_values(vec![Value::integer(1), Value::text("a")]))
+            .expect("the row is held");
+        assert_eq!(row, 1, "the row is held under one number");
 
         engine.close_engine().unwrap();
     }

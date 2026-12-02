@@ -1586,6 +1586,19 @@ impl WALManager {
         self.writer_epoch
     }
 
+    /// This node's own position in **its own** number space.
+    ///
+    /// This is the number space this node's own entries are numbered in, and
+    /// it is **not** the file's LSN: the entries this node relays take slots
+    /// in the file's LSN space, and a cut advertised in the file's LSN space
+    /// would overshoot the writer's true position — the peer would resume
+    /// past the writer's last entry and never converge.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R14.
+    pub fn own_writer_lsn(&self) -> u64 {
+        self.own_writer_lsn.load(Ordering::Acquire)
+    }
+
     /// Extract sequence number from WAL filename
     fn extract_sequence_from_filename(filename: &str) -> Option<u64> {
         // Try new format: wal_00000001.log
