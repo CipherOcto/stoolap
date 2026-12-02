@@ -168,7 +168,14 @@ mod tests {
         match err {
             Error::WalEntryAuthorityInvalid { table, reason } => {
                 assert_eq!(table, "users");
-                assert!(reason.contains("not a revocation record"), "got: {reason}");
+                // The reason is the shared crate's, so the assertion is on
+                // what the shared crate says and not on a phrase this tree
+                // owns. The parse is strict: a blob that is not a record
+                // fails on its first field.
+                assert!(
+                    reason.contains("revocation record"),
+                    "the refusal must name the record it could not read, got: {reason}"
+                );
             }
             other => panic!("expected an authority refusal, got {other:?}"),
         }
