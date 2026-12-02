@@ -1307,6 +1307,38 @@ impl VersionStore {
         self.set_indexed_key(row_id, key, deleted);
     }
 
+    /// Advance the **ordering key** of the row at `row_id`.
+    ///
+    /// The row's content does not change: the reader has already applied a
+    /// version that says exactly this. What changes is the reader's
+    /// statement about **where the row sits in the writer's order**, and it
+    /// must be the newest key the reader has seen for it — otherwise an
+    /// entry between the old key and the new one passes the ordering rule
+    /// as if it were newer than the row it would replace.
+    ///
+    /// `false` means the row is not there, or the installed key is already
+    /// the newer one.
+    ///
+    /// See RFC-0978 §The requirements, R3 and R6.
+    pub fn advance_installed_ordering_key(
+        &self,
+        row_id: i64,
+        writer_epoch: u64,
+        ordering_key: u64,
+    ) -> bool {
+        let mut versions = self.versions.write();
+        let Some(chain) = versions.get_mut(row_id) else {
+            return false;
+        };
+        let installed = (chain.version.writer_epoch, chain.version.ordering_key);
+        if (writer_epoch, ordering_key) <= installed {
+            return false;
+        }
+        chain.version.writer_epoch = writer_epoch;
+        chain.version.ordering_key = ordering_key;
+        true
+    }
+
     /// Adds multiple versions in batch - used by commit
     ///
     /// Updates both the version store and the arena atomically per row.
@@ -5546,7 +5578,28 @@ impl VersionStore {
                 let existing = &existing_entry.version;
                 // Check if data is identical (both deleted status and row data)
                 if existing.is_deleted() == is_deleted && existing.data == row_data {
-                    // Identical data already exists, skip to avoid duplicate
+                    // Identical data already exists, skip to avoid duplicate.
+                    //
+                    // The row's **content** does not change, but its **key**
+                    // does: the reader's statement about where this row sits
+                    // in the writer's order must be the newest key the reader
+                    // has seen for it. A key left behind would let an entry
+                    // between the old key and the new one through the
+                    // ordering rule as if it were newer than the row it
+                    // replaces, and the reader would hold a row that is
+                    // older than the writer's state it already applied.
+                    //
+                    // See RFC-0978 §The requirements, R3 and R6.
+                    let incoming = (version.writer_epoch, version.ordering_key);
+                    let installed = (existing.writer_epoch, existing.ordering_key);
+                    if incoming > installed && incoming.1 != 0 {
+                        drop(versions);
+                        self.advance_installed_ordering_key(
+                            row_id,
+                            version.writer_epoch,
+                            version.ordering_key,
+                        );
+                    }
                     // Still update auto_increment counter
                     if row_id > 0 {
                         self.set_auto_increment_counter(row_id);

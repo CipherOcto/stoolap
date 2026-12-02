@@ -127,28 +127,10 @@ impl AppliedKeys {
         }
 
         // A key **below** the base opens the run lower than the reader
-        // thought. The reader opened the run at the first key it saw, and a
-        // key that arrives below it says the run started earlier: the keys
-        // between are a hole the reader did not know it had.
-        //
-        // The watermark drops below the hole. The reader does not hold the
-        // writer's state above a hole it has just discovered, and saying so
-        // is the honest answer: the peer asks for the missing keys again,
-        // and the reader does not claim a completeness it does not have.
+        // thought.
         //
         // See RFC-0978 §The requirements, R10 and R17.
-        let base = self.base.get(&epoch).copied().unwrap_or(0);
-        if lsn < base {
-            if lsn == 0 {
-                // Zero is not a position in a writer's order.
-                return KeyOutcome::Gap;
-            }
-            self.base.insert(epoch, lsn);
-            self.contiguous.insert(epoch, lsn - 1);
-            let missing = self.missing.entry(epoch).or_default();
-            for key in (lsn + 1)..base {
-                missing.insert(key);
-            }
+        if self.observe_below_base(epoch, lsn, true) {
             return KeyOutcome::Gap;
         }
 
@@ -284,6 +266,57 @@ impl AppliedKeys {
             .get(&epoch)
             .and_then(|at| at.get(&lsn))
             .is_some_and(|recorded| recorded != digest)
+    }
+
+    /// A key that arrived **below** the run the reader opened.
+    ///
+    /// The reader opened the run at the first key it saw, and a key below
+    /// that says the run started earlier: the keys between are a hole the
+    /// reader did not know it had. The run opens lower, the hole is named,
+    /// and the watermark drops below it — the reader does not hold the
+    /// writer's state above a hole it has just discovered, and saying so is
+    /// the honest answer: the peer asks for the missing keys again, and the
+    /// reader does not claim a completeness it does not have.
+    ///
+    /// `held` says whether the reader holds the key: an entry that was
+    /// applied is held, and an entry that was refused is not. A refused key
+    /// is one of the entries to ask for again, and the watermark sits below
+    /// it.
+    ///
+    /// `true` means the key was below the run's opening, and the run has
+    /// moved. `false` means the key is inside the run, and nothing moved.
+    ///
+    /// This is called **before** the entry is judged against the watermark,
+    /// because a key below the opening is not a regression: it is the
+    /// reader's own opening that was too high, and refusing the entry would
+    /// lose a write the writer made and would leave the hole unnamed.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R17.
+    pub fn observe_below_base(&mut self, epoch: u64, lsn: u64, held: bool) -> bool {
+        let base = self.base.get(&epoch).copied().unwrap_or(0);
+        if lsn == 0 || lsn >= base {
+            return false;
+        }
+        self.base.insert(epoch, lsn);
+        if held {
+            // The reader holds the key: the run opens there, and the keys
+            // between it and the old opening are the hole.
+            self.contiguous.insert(epoch, lsn);
+            let missing = self.missing.entry(epoch).or_default();
+            for key in (lsn + 1)..base {
+                missing.insert(key);
+            }
+        } else {
+            // The reader does **not** hold the key: it was refused, and it
+            // is one of the entries to ask for again. The watermark sits
+            // below it.
+            self.contiguous.insert(epoch, lsn - 1);
+            let missing = self.missing.entry(epoch).or_default();
+            for key in lsn..base {
+                missing.insert(key);
+            }
+        }
+        true
     }
 
     /// Claim a writer position for an entry.
@@ -559,7 +592,11 @@ mod tests {
         // The key below the base arrives.
         assert_eq!(keys.observe(1, 7), KeyOutcome::Gap);
         assert_eq!(keys.base(1), Some(7), "the run opens lower");
-        assert_eq!(keys.watermark(1), 6, "the watermark drops below the hole");
+        assert_eq!(
+            keys.watermark(1),
+            7,
+            "the reader holds the key it applied, so the watermark is there"
+        );
         assert_eq!(keys.missing(1), vec![8, 9]);
         assert!(!keys.is_contiguous(1), "the hold of the state is torn");
 

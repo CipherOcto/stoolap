@@ -976,6 +976,57 @@ impl MVCCEngine {
         self.apply_wal_entry_mode(entry, ApplyMode::Recovery)
     }
 
+    /// The reader's own row id for a row the reader does not hold yet.
+    ///
+    /// The id is derived the way the reader's own insert derives it: the
+    /// primary key's value when the key is an integer, and the reader's own
+    /// counter when it is not. The number the reader gave to something else
+    /// is not reused — a peer's row that took a number the reader had
+    /// already given to a row of its own would replace it.
+    ///
+    /// The `Err` is the reason the reader could not choose a number: the
+    /// number the key names is a row the reader wrote, or the reader has no
+    /// free number to give.
+    ///
+    /// See RFC-0978 §The requirements, R1 and R22.
+    fn reader_local_row_id(
+        store: &crate::storage::mvcc::version_store::VersionStore,
+        row: &crate::core::Row,
+        table: &str,
+    ) -> std::result::Result<i64, Error> {
+        let schema = store.schema().clone();
+        let key_id = schema
+            .pk_column_index()
+            .and_then(|idx| row.get(idx))
+            .and_then(|value| value.as_int64());
+        let preferred = match key_id {
+            Some(id) => id,
+            None => store.get_next_auto_increment_id(),
+        };
+        if store.row_id_is_taken(preferred) {
+            if store.holds_reader_own_row(preferred) {
+                return Err(Error::WalEntryKeyConflict {
+                    table: table.to_string(),
+                    detail: format!(
+                        "the row this reader wrote holds the number {preferred}, and a peer's \
+                         row may not take its place"
+                    ),
+                });
+            }
+            return store
+                .allocate_free_row_id()
+                .ok_or_else(|| Error::WalEntryDecode {
+                    table: table.to_string(),
+                    detail: "the reader cannot find a free row number for the peer's row"
+                        .to_string(),
+                });
+        }
+        // The counter is kept ahead of the number the reader used, the way
+        // the reader's own insert keeps it ahead of a primary key's value.
+        store.set_auto_increment_counter(preferred);
+        Ok(preferred)
+    }
+
     /// Apply a single WAL entry, in either the recovery or the replicated mode.
     ///
     /// The two callers of the apply need different things, and the difference
@@ -1413,44 +1464,7 @@ impl MVCCEngine {
                             // instead: a number nobody holds.
                             //
                             // See RFC-0978 section The requirements, R1 and R12.
-                            let schema = store.schema().clone();
-                            let key_id = schema
-                                .pk_column_index()
-                                .and_then(|idx| row_version.data.get(idx))
-                                .and_then(|value| value.as_int64());
-                            let preferred = match key_id {
-                                Some(id) => id,
-                                None => store.get_next_auto_increment_id(),
-                            };
-                            if store.row_id_is_taken(preferred) {
-                                if store.holds_reader_own_row(preferred) {
-                                    return Err(Error::WalEntryKeyConflict {
-                                        table: table_name,
-                                        detail: format!(
-                                            "the row this reader wrote holds the number \
-                                             {preferred}, and a peer's row may not take its \
-                                             place"
-                                        ),
-                                    });
-                                }
-                                match store.allocate_free_row_id() {
-                                    Some(id) => id,
-                                    None => {
-                                        return Err(Error::WalEntryDecode {
-                                            table: table_name,
-                                            detail: "the reader cannot find a free row number \
-                                                     for the peer's row"
-                                                .to_string(),
-                                        });
-                                    }
-                                }
-                            } else {
-                                // The counter is kept ahead of the number the
-                                // reader used, the way the reader's own insert
-                                // keeps it ahead of a primary key's value.
-                                store.set_auto_increment_counter(preferred);
-                                preferred
-                            }
+                            Self::reader_local_row_id(&store, &row_version.data, &table_name)?
                         } else {
                             entry.row_id
                         }
@@ -1530,6 +1544,31 @@ impl MVCCEngine {
                         );
                         if !at_the_installed_key {
                             if !store.holds_content(target_row_id, &row_version) {
+                                // The entry is refused: it is at or below the
+                                // watermark, and the watermark says the
+                                // reader has already passed it.
+                                //
+                                // And when the key is **below** the run the
+                                // reader opened, the refusal is not the end
+                                // of it: the reader's own opening was too
+                                // high, the keys between are a hole the
+                                // reader did not know it had, and the hole is
+                                // named and the watermark drops below it. The
+                                // peer asks again, and the entry is applied
+                                // then — the refusal loses nothing, and the
+                                // reader does not claim a completeness it does
+                                // not have.
+                                //
+                                // See RFC-0978 §The requirements, R4, R10 and
+                                // R17.
+                                {
+                                    let mut keys = self.applied_keys.lock().unwrap();
+                                    keys.observe_below_base(
+                                        entry.writer_epoch,
+                                        entry.writer_lsn,
+                                        false,
+                                    );
+                                }
                                 return Err(Error::WalEntryLsnRegression {
                                     expected: watermark,
                                     actual: entry.writer_lsn,
@@ -5444,7 +5483,8 @@ impl MVCCEngine {
             // See RFC-0978 §The requirements, R6 and R13.
             let _replicated_apply_guard = store.replicated_apply_guard();
             let mut rows = 0u64;
-            reader.for_each(|row_id, version| {
+            let mut skipped = 0u64;
+            reader.for_each(|_row_id, version| {
                 // The row's own key when it has one, and the cut otherwise:
                 // a snapshot of a reader that stamped its rows keeps their
                 // keys, and a snapshot of one that did not falls back to the
@@ -5454,10 +5494,58 @@ impl MVCCEngine {
                 } else {
                     cut
                 };
-                store.install_replicated_version(row_id, version, writer_epoch, key);
+
+                // The row is addressed by its **key**, and the number it
+                // takes is the **reader's** own. The snapshot's row ids are
+                // the writer's numbering, and installing under them would
+                // land the writer's rows on whatever the reader holds at
+                // those numbers — which is very often a row the reader
+                // wrote itself.
+                //
+                // And a row the reader wrote is not the snapshot's to
+                // replace: the snapshot may not take the reader's own row
+                // away. The row is left as it is, and the count says how
+                // many rows the snapshot did not have its way with.
+                //
+                // See RFC-0978 §The requirements, R1, R6, R13 and R22.
+                let target = match store.row_at_row_key(&version.data) {
+                    Some(id) => {
+                        if store.holds_reader_own_row(id) {
+                            tracing::warn!(
+                                table = %table_name_lower,
+                                row = id,
+                                "the snapshot does not replace a row this reader wrote"
+                            );
+                            skipped += 1;
+                            return true;
+                        }
+                        id
+                    }
+                    None => match Self::reader_local_row_id(&store, &version.data, &table_name_lower)
+                    {
+                        Ok(id) => id,
+                        Err(e) => {
+                            tracing::warn!(
+                                table = %table_name_lower,
+                                error = %e,
+                                "the snapshot's row could not be given a number this reader                                  does not already hold"
+                            );
+                            skipped += 1;
+                            return true;
+                        }
+                    },
+                };
+                store.install_replicated_version(target, version, writer_epoch, key);
                 rows += 1;
                 true
             })?;
+            if skipped > 0 {
+                tracing::warn!(
+                    table = %table_name_lower,
+                    skipped,
+                    "the snapshot left the reader's own rows alone"
+                );
+            }
             install.rows += rows;
             install.tables.push(table_name.clone());
         }
@@ -8165,6 +8253,54 @@ mod tests {
         engine.close_engine().unwrap();
     }
 
+    /// A snapshot does not replace a row the reader wrote.
+    ///
+    /// The snapshot is the writer's state at a cut, and the reader's own
+    /// rows are the reader's: a peer that hands over a snapshot does not
+    /// take the reader's row away with it. The row is left as it is.
+    ///
+    /// See RFC-0978 §The requirements, R13 and R22.
+    #[test]
+    fn a_snapshot_does_not_replace_a_row_the_reader_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.bin");
+        // The snapshot's row holds the key the reader's own row holds.
+        snapshot_file(&path, 1000, "theirs");
+
+        // The reader, with a row of its own under that key.
+        let engine = engine_with_users();
+        let store = engine.get_version_store("users").unwrap();
+        store.add_version(
+            1,
+            RowVersion::new(
+                1,
+                Row::from_values(vec![Value::integer(1), Value::text("mine")]),
+            ),
+        );
+        assert_eq!(
+            store.row_origin(1),
+            Some(RowOrigin::Local),
+            "the row is the reader's own"
+        );
+
+        let install = engine
+            .install_snapshot_set(&[("users".to_string(), path)], 1000, 7)
+            .expect("the snapshot must install");
+
+        // The snapshot's row did not take the reader's row's place.
+        assert_eq!(
+            store.row_origin(1),
+            Some(RowOrigin::Local),
+            "the reader's row is still the reader's row"
+        );
+        assert_eq!(
+            install.rows, 0,
+            "the snapshot had no row of its own to install"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
     #[test]
     fn a_snapshot_set_with_two_cuts_is_refused() {
         // The tables of one snapshot set share one cut. A reader that holds
@@ -8970,6 +9106,128 @@ mod tests {
             state.held_lsn <= engine.current_wal_lsn(),
             "the own writer's position is not ahead of the file's LSN"
         );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// The reader's statement about a row advances with the writer's key.
+    ///
+    /// The content is already installed, so the row does not change — but
+    /// the reader's statement about **where the row sits in the writer's
+    /// order** must advance too. A key left behind would let an entry
+    /// between the old key and the new one through the ordering rule as if
+    /// it were newer than the row it replaces, and the reader would hold a
+    /// row that is older than the writer's state it already applied.
+    ///
+    /// See RFC-0978 §The requirements, R3 and R6.
+    #[test]
+    fn an_identical_content_still_advances_the_installed_key() {
+        let engine = engine_with_users();
+
+        // The writer's row, at the writer's key 5.
+        let first = keyed_insert_entry(7, 5, 1);
+        engine
+            .apply_wal_entry_bytes(&first.encode())
+            .expect("the first entry must be applied");
+
+        let store = engine.get_version_store("users").unwrap();
+        assert_eq!(store.installed_ordering_key(1), Some((7, 5)));
+
+        // The same content again, at the writer's key 7: the row does not
+        // change, and the reader's statement about it must.
+        let second = keyed_insert_entry(7, 7, 1);
+        engine
+            .apply_wal_entry_bytes(&second.encode())
+            .expect("the second entry must be applied");
+        assert_eq!(
+            store.installed_ordering_key(1),
+            Some((7, 7)),
+            "the installed key advances with the writer's key"
+        );
+
+        // And now a **different** content at the key 6, which is between
+        // the two: it is older than the reader's row, and it is refused.
+        let mut older = insert_entry(
+            "users",
+            &USERS_COLUMNS,
+            1,
+            vec![Value::integer(1), Value::text("older")],
+        );
+        older.writer_epoch = 7;
+        older.writer_lsn = 6;
+        let err = engine
+            .apply_wal_entry_bytes(&older.encode())
+            .expect_err("an older key must not replace a newer version");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryLsnRegression { expected, actual }) => {
+                assert_eq!(expected, 7);
+                assert_eq!(actual, 6);
+            }
+            other => panic!("expected a regression, got {other:?}"),
+        }
+
+        // The row is still the writer's row, at the writer's newest key.
+        let held = store
+            .row_at_row_key(&Row::from_values(vec![Value::integer(1), Value::text("a")]))
+            .expect("the row is held");
+        assert_eq!(held, 1);
+        assert_eq!(store.installed_ordering_key(1), Some((7, 7)));
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A key **below** the run the reader opened is refused, and the hole
+    /// it names is the reader's to answer for.
+    ///
+    /// The reader opened its run at the first key it saw, and a key below
+    /// that says the run started earlier. The entry is refused — it is at or
+    /// below the watermark — but the refusal is not the end of it: the hole
+    /// is named and the watermark drops below it, so the peer asks again and
+    /// the write is not lost.
+    ///
+    /// See RFC-0978 §The requirements, R4, R10 and R17.
+    #[test]
+    fn a_key_below_the_run_is_refused_and_names_the_hole() {
+        let engine = engine_with_users();
+
+        // The run opens at the writer's key 3.
+        let first = keyed_insert_entry(7, 3, 3);
+        engine
+            .apply_wal_entry_bytes(&first.encode())
+            .expect("the first entry must be applied");
+        let second = keyed_insert_entry(7, 4, 4);
+        engine
+            .apply_wal_entry_bytes(&second.encode())
+            .expect("the second entry must be applied");
+
+        {
+            let keys = engine.applied_keys.lock().unwrap();
+            assert_eq!(keys.watermark(7), 4);
+        }
+
+        // A key below the run's opening arrives.
+        let below = keyed_insert_entry(7, 2, 2);
+        let err = engine
+            .apply_wal_entry_bytes(&below.encode())
+            .expect_err("a key below the run is refused");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryLsnRegression { actual, .. }) => {
+                assert_eq!(actual, 2)
+            }
+            other => panic!("expected a regression, got {other:?}"),
+        }
+
+        // The hole is named and the watermark dropped below it: the reader
+        // does not claim a completeness it does not have.
+        {
+            let keys = engine.applied_keys.lock().unwrap();
+            assert_eq!(keys.watermark(7), 1, "the watermark drops below the hole");
+            assert_eq!(
+                keys.missing(7),
+                vec![2],
+                "the refused key is the entry to ask for again"
+            );
+        }
 
         engine.close_engine().unwrap();
     }
