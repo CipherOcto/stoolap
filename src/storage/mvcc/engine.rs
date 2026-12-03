@@ -2046,14 +2046,27 @@ impl MVCCEngine {
                                 match deserialize_row_payload(&entry.data) {
                                     Ok(decoded) => {
                                         let mut version = decoded.version;
-                                        if let Some(ref names) = decoded.column_names {
-                                            version.data = map_row_by_name(
-                                                store.schema().as_ref(),
-                                                names,
-                                                &version.data,
-                                            );
+                                        // A payload with **no names** cannot be
+                                        // mapped: the values are positional,
+                                        // and a positional read against the
+                                        // reader's own catalog is a read of
+                                        // the wrong row. A delete that cannot
+                                        // be mapped is not applied to some
+                                        // other row instead.
+                                        //
+                                        // See RFC-0978 §The requirements, R1
+                                        // and R2.
+                                        match decoded.column_names {
+                                            Some(ref names) => {
+                                                version.data = map_row_by_name(
+                                                    store.schema().as_ref(),
+                                                    names,
+                                                    &version.data,
+                                                );
+                                                store.row_at_row_key(&version.data)
+                                            }
+                                            None => None,
                                         }
-                                        store.row_at_row_key(&version.data)
                                     }
                                     Err(_) => None,
                                 }
