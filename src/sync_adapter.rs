@@ -737,7 +737,7 @@ impl DatabaseSyncAdapter for StoolapAdapter {
         // sender's to choose.
         //
         // See RFC-0978 §The requirements, R15.
-        let verified = self.verify_entry(entry)?;
+        self.verify_entry(entry)?;
 
         // Use apply_wal_entry_relay (not apply_wal_entry_bytes) to support
         // chain relay topologies (RFC-0862 §4.3.3.1). The relay method:
@@ -748,9 +748,15 @@ impl DatabaseSyncAdapter for StoolapAdapter {
         // A failure at any step is reported, not swallowed: the old code
         // logged a failed WAL re-entry and returned Ok, which told the peer
         // the entry was durable and readable when it was neither.
+        //
+        // The **sealed** entry is handed on, and the substrate verifies the
+        // check itself: the adapter's verification above is the adapter's
+        // own, and the substrate's does not depend on there being an adapter.
+        //
+        // See RFC-0978 §The requirements, R15 and R25.
         self.engine
             .lock()
-            .apply_wal_entry_relay(&verified)
+            .apply_wal_entry_relay(entry)
             .map_err(map_apply_error)
     }
 
@@ -763,6 +769,13 @@ impl DatabaseSyncAdapter for StoolapAdapter {
     /// See RFC-0978 §The requirements, R15.
     fn set_integrity_key(&self, key: [u8; 32]) -> Result<(), SyncError> {
         *self.integrity_key.lock() = Some(key);
+        // The **substrate** holds the key too, so that it verifies an
+        // entry itself. The adapter's verification and the substrate's are
+        // the same check computed twice: the point of the substrate's own
+        // verification is that it does not depend on there being an adapter.
+        //
+        // See RFC-0978 §The requirements, R15 and R25.
+        self.engine.lock().set_integrity_key(key);
         Ok(())
     }
 
@@ -792,8 +805,8 @@ impl DatabaseSyncAdapter for StoolapAdapter {
             // single-entry path does.
             //
             // See RFC-0978 §The requirements, R15.
-            let verified = match self.verify_entry(entry) {
-                Ok(verified) => verified,
+            match self.verify_entry(entry) {
+                Ok(_) => {}
                 Err(error) => {
                     return Err(BatchApplyFailure {
                         applied,
@@ -801,8 +814,12 @@ impl DatabaseSyncAdapter for StoolapAdapter {
                         error,
                     });
                 }
-            };
-            if let Err(error) = engine.apply_wal_entry_relay(&verified) {
+            }
+            // The sealed entry is handed on, and the substrate verifies the
+            // check itself.
+            //
+            // See RFC-0978 §The requirements, R15 and R25.
+            if let Err(error) = engine.apply_wal_entry_relay(entry) {
                 // The prefix ends here. The entries after this one are not
                 // applied, and the reader holds exactly what was applied
                 // before the failure.

@@ -496,6 +496,16 @@ pub struct MVCCEngine {
     ///
     /// See RFC-0978 §The requirements, R10 and R14.
     applied_keys: Mutex<AppliedKeys>,
+    /// The key the entries are authenticated with.
+    ///
+    /// The substrate holds the key so that **it** can verify an entry, and
+    /// not only the adapter in front of it: a caller that reaches the
+    /// substrate's own entry point directly must not be able to apply an
+    /// unauthenticated entry. The check is what says the entry came from
+    /// the peer it claims to come from.
+    ///
+    /// See RFC-0978 §The requirements, R15 and R25.
+    integrity_key: RwLock<Option<[u8; 32]>>,
 }
 
 /// A parsed `ALTER TABLE` change.
@@ -615,6 +625,7 @@ impl MVCCEngine {
             fk_reverse_cache: RwLock::new((u64::MAX, StringMap::default())),
             snapshot_timestamps: RwLock::new(FxHashMap::default()),
             applied_keys: Mutex::new(AppliedKeys::default()),
+            integrity_key: RwLock::new(None),
         }
     }
 
@@ -5264,13 +5275,24 @@ impl MVCCEngine {
             )));
         }
 
+        // The entry's own check is verified **before** the entry is
+        // applied, and the substrate verifies it **itself**: a caller that
+        // reaches this entry point directly must not be able to apply an
+        // unauthenticated entry. The check is a frame around the entry, and
+        // what is decoded is the entry the frame carried.
+        //
+        // See RFC-0978 §The requirements, R15 and R25.
+        let body = self
+            .verify_entry_bytes(entry)
+            .map_err(ApplyWalEntryError::Apply)?;
+
         // The header and the data are decoded together, and the entry's own
         // integrity check covers both. The header holds the bytes that select
         // the parse (the flags) and the order (the LSN), so a check over the
         // data alone leaves them free to be changed without detection.
         let wal_entry = crate::storage::mvcc::wal_manager::WALEntry::decode(
-            &entry[..WAL_HEADER_SIZE as usize],
-            &entry[WAL_HEADER_SIZE as usize..],
+            &body[..WAL_HEADER_SIZE as usize],
+            &body[WAL_HEADER_SIZE as usize..],
         )
         .map_err(|e| ApplyWalEntryError::Decode(format!("WALEntry::decode failed: {e}")))?;
 
@@ -5348,13 +5370,25 @@ impl MVCCEngine {
             )));
         }
 
+        // The entry's own check is verified **before** the entry is
+        // applied, and the substrate verifies it **itself**: the adapter in
+        // front verifies too, and the point of this verification is that it
+        // does not depend on there being an adapter. The check is a frame
+        // around the entry, and what is decoded is the entry the frame
+        // carried.
+        //
+        // See RFC-0978 §The requirements, R15 and R25.
+        let body = self
+            .verify_entry_bytes(entry)
+            .map_err(ApplyWalEntryError::Apply)?;
+
         // The header and the data are decoded together, and the entry's own
         // integrity check covers both. The header holds the bytes that select
         // the parse (the flags) and the order (the LSN), so a check over the
         // data alone leaves them free to be changed without detection.
         let mut wal_entry = crate::storage::mvcc::wal_manager::WALEntry::decode(
-            &entry[..WAL_HEADER_SIZE as usize],
-            &entry[WAL_HEADER_SIZE as usize..],
+            &body[..WAL_HEADER_SIZE as usize],
+            &body[WAL_HEADER_SIZE as usize..],
         )
         .map_err(|e| ApplyWalEntryError::Decode(format!("WALEntry::decode failed: {e}")))?;
 
@@ -5464,6 +5498,46 @@ impl MVCCEngine {
         }
 
         Ok(())
+    }
+
+    /// Put the key the entries are authenticated with.
+    ///
+    /// The substrate verifies the check itself, so the key belongs here as
+    /// well as on the adapter in front of it. A substrate that holds no key
+    /// cannot verify an entry, and a reader that cannot verify must refuse
+    /// the entry rather than apply it unverified.
+    ///
+    /// See RFC-0978 §The requirements, R15 and R25.
+    pub fn set_integrity_key(&self, key: [u8; 32]) {
+        *self.integrity_key.write().unwrap() = Some(key);
+    }
+
+    /// The key the entries are authenticated with, if one is set.
+    pub fn integrity_key(&self) -> Option<[u8; 32]> {
+        *self.integrity_key.read().unwrap()
+    }
+
+    /// Verify an entry's own check, before the entry touches the state.
+    ///
+    /// The substrate verifies the check **itself**, so that a caller
+    /// reaching the substrate's own entry point directly cannot apply an
+    /// unauthenticated entry. The adapter in front verifies too, and the two
+    /// verifications cost one hash each: the point of the substrate's own
+    /// verification is that it does not depend on there being an adapter.
+    ///
+    /// A substrate that holds **no key** cannot verify, and the entry is
+    /// refused: an unauthenticated entry is an entry whose flags and whose
+    /// ordering key are the sender's to choose.
+    ///
+    /// See RFC-0978 §The requirements, R15 and R25.
+    pub fn verify_entry_bytes(&self, entry: &[u8]) -> Result<Vec<u8>> {
+        let Some(key) = self.integrity_key() else {
+            return Err(Error::WalEntryIntegrity(
+                "the entry cannot be verified: this reader holds no integrity key".to_string(),
+            ));
+        };
+        crate::storage::mvcc::wal_manager::verify_entry_mac(&key, entry)
+            .map_err(|e| Error::WalEntryIntegrity(e.to_string()))
     }
 
     /// The reader's watermark for a writer: the last **contiguous** writer
@@ -6983,6 +7057,119 @@ mod tests {
     /// them.
     const USERS_COLUMNS: [&str; 2] = ["id", "name"];
 
+    /// The key the test entries are authenticated with.
+    const TEST_KEY: [u8; 32] = [0x5Au8; 32];
+
+    /// Apply an entry the way a peer would: **sealed** with the test key,
+    /// and the engine holding that key.
+    ///
+    /// The substrate verifies an entry's own check before it touches the
+    /// state, so a test that applies an entry applies a sealed one — the
+    /// same way the peer does.
+    ///
+    /// See RFC-0978 §The requirements, R15 and R25.
+    fn apply_sealed(
+        engine: &MVCCEngine,
+        entry: &WALEntry,
+    ) -> std::result::Result<(), ApplyWalEntryError> {
+        engine.set_integrity_key(TEST_KEY);
+        let body = entry.encode();
+        let check = crate::storage::mvcc::wal_manager::mac_entry(&TEST_KEY, &body);
+        let mut sealed = body;
+        sealed.extend_from_slice(&check);
+        engine.apply_wal_entry_bytes(&sealed)
+    }
+
+    /// The substrate refuses an entry whose check does not hold.
+    ///
+    /// The substrate verifies the check **itself**, so a caller that
+    /// reaches the substrate's own entry point directly — with no adapter
+    /// in front of it — cannot apply an unauthenticated entry. An
+    /// unauthenticated entry is an entry whose flags and whose ordering key
+    /// are the sender's to choose, so it must not touch the state.
+    ///
+    /// See RFC-0978 §The requirements, R15 and R25.
+    #[test]
+    fn the_substrate_refuses_an_entry_whose_check_does_not_hold() {
+        let engine = engine_with_users();
+        engine.set_integrity_key(TEST_KEY);
+
+        // The entry is well formed, and its check is **not** on it.
+        let entry = keyed_insert_entry(7, 1, 1);
+        let err = engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect_err("the entry must be refused");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryIntegrity(reason)) => {
+                assert!(
+                    reason.contains("integrity check"),
+                    "the refusal names the check, got: {reason}"
+                );
+            }
+            other => panic!("the entry must be refused as an integrity failure, got: {other:?}"),
+        }
+
+        // And nothing landed: the reader holds no row of the peer's.
+        let store = engine.get_version_store("users").unwrap();
+        assert!(
+            store
+                .row_at_row_key(&Row::from_values(vec![Value::integer(1), Value::text("a")]))
+                .is_none(),
+            "the refused entry left nothing behind"
+        );
+        assert_eq!(
+            engine.applied_writer_key(7),
+            0,
+            "the refused entry did not move the watermark"
+        );
+    }
+
+    /// A substrate that holds **no key** refuses the entry.
+    ///
+    /// A reader that cannot verify must refuse the entry rather than apply
+    /// it unverified: the alternative is a reader that takes a peer's word
+    /// for the entry's flags and its ordering key, which is the entry's
+    /// whole point.
+    ///
+    /// See RFC-0978 §The requirements, R15 and R25.
+    #[test]
+    fn a_substrate_that_holds_no_key_refuses_the_entry() {
+        let engine = engine_with_users();
+        let entry = keyed_insert_entry(7, 1, 1);
+        let err = engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect_err("the entry must be refused");
+        match err {
+            ApplyWalEntryError::Apply(Error::WalEntryIntegrity(reason)) => {
+                assert!(
+                    reason.contains("no integrity key"),
+                    "the refusal names the missing key, got: {reason}"
+                );
+            }
+            other => panic!("the entry must be refused, got: {other:?}"),
+        }
+    }
+
+    /// Relay an entry the way a peer would: **sealed** with the test key,
+    /// and the engine holding that key.
+    ///
+    /// The relay path verifies the check itself, exactly as the apply path
+    /// does: a relayed entry is an entry from a peer, and it is verified
+    /// before it touches the state.
+    ///
+    /// See RFC-0978 §The requirements, R15 and R25.
+    fn relay_sealed(
+        engine: &MVCCEngine,
+        entry: &WALEntry,
+    ) -> std::result::Result<(), ApplyWalEntryError> {
+        engine.set_integrity_key(TEST_KEY);
+        let body = entry.encode();
+        let check = crate::storage::mvcc::wal_manager::mac_entry(&TEST_KEY, &body);
+        let mut sealed = body;
+        sealed.extend_from_slice(&check);
+        engine.apply_wal_entry_relay(&sealed)
+    }
+
     #[test]
     fn test_engine_creation() {
         let engine = MVCCEngine::in_memory();
@@ -7821,9 +8008,7 @@ mod tests {
 
         for lsn in 1..=3 {
             let entry = keyed_insert_entry(7, lsn, lsn as i64);
-            engine
-                .apply_wal_entry_bytes(&entry.encode())
-                .expect("the entry must be applied");
+            apply_sealed(&engine, &entry).expect("the entry must be applied");
         }
 
         assert_eq!(engine.applied_writer_key(7), 3);
@@ -7838,15 +8023,11 @@ mod tests {
         let engine = engine_with_users();
 
         let first = keyed_insert_entry(7, 1, 1);
-        engine
-            .apply_wal_entry_bytes(&first.encode())
-            .expect("the first entry must be applied");
+        apply_sealed(&engine, &first).expect("the first entry must be applied");
 
         // The writer's second entry never arrives; the third does.
         let third = keyed_insert_entry(7, 3, 3);
-        engine
-            .apply_wal_entry_bytes(&third.encode())
-            .expect("the third entry must be applied");
+        apply_sealed(&engine, &third).expect("the third entry must be applied");
 
         // The watermark sits below the hole: the reader does not hold the
         // writer's state at 3, and says so.
@@ -7992,9 +8173,7 @@ mod tests {
         // the row's key, so the reader finds the row it is refusing to
         // remove.
         let entry = delete_entry(7, 1, 1, vec![Value::integer(1), Value::text("mine")]);
-        let err = engine
-            .apply_wal_entry_bytes(&entry.encode())
-            .expect_err("the delete must be refused");
+        let err = apply_sealed(&engine, &entry).expect_err("the delete must be refused");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryDestructiveRefused { table, .. }) => {
                 assert_eq!(table, "users");
@@ -8028,14 +8207,10 @@ mod tests {
         let engine = engine_with_users();
 
         let insert = keyed_insert_entry(7, 1, 1);
-        engine
-            .apply_wal_entry_bytes(&insert.encode())
-            .expect("the insert must be applied");
+        apply_sealed(&engine, &insert).expect("the insert must be applied");
 
         let entry = delete_entry(7, 2, 1, vec![Value::integer(1), Value::text("a")]);
-        engine
-            .apply_wal_entry_bytes(&entry.encode())
-            .expect("the delete must be applied");
+        apply_sealed(&engine, &entry).expect("the delete must be applied");
 
         let store = engine.get_version_store("users").unwrap();
         assert!(store.is_deleted(1), "the peer's row is gone");
@@ -8058,9 +8233,7 @@ mod tests {
         let store = reader_written_row(&engine, 1);
 
         let entry = truncate_entry(7, 1);
-        let err = engine
-            .apply_wal_entry_bytes(&entry.encode())
-            .expect_err("the truncate must be refused");
+        let err = apply_sealed(&engine, &entry).expect_err("the truncate must be refused");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryDestructiveRefused { table, .. }) => {
                 assert_eq!(table, "users");
@@ -8087,9 +8260,7 @@ mod tests {
         let store = reader_written_row(&engine, 1);
 
         let entry = drop_entry(7, 1);
-        let err = engine
-            .apply_wal_entry_bytes(&entry.encode())
-            .expect_err("the drop must be refused");
+        let err = apply_sealed(&engine, &entry).expect_err("the drop must be refused");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryDestructiveRefused { table, .. }) => {
                 assert_eq!(table, "users");
@@ -8124,9 +8295,7 @@ mod tests {
         let engine = engine_with_append_only_users();
 
         let insert = keyed_insert_entry(7, 1, 1);
-        engine
-            .apply_wal_entry_bytes(&insert.encode())
-            .expect("the insert must be applied");
+        apply_sealed(&engine, &insert).expect("the insert must be applied");
 
         for (what, entry) in [
             (
@@ -8136,9 +8305,7 @@ mod tests {
             ("truncate", truncate_entry(7, 2)),
             ("drop", drop_entry(7, 2)),
         ] {
-            let err = engine
-                .apply_wal_entry_bytes(&entry.encode())
-                .expect_err("the operation must be refused");
+            let err = apply_sealed(&engine, &entry).expect_err("the operation must be refused");
             match err {
                 ApplyWalEntryError::Apply(Error::WalEntryDestructiveRefused { table, .. }) => {
                     assert_eq!(table, "users", "the refusal must name the table ({what})");
@@ -8170,9 +8337,7 @@ mod tests {
         let engine = engine_with_users();
 
         let entry = add_column_entry("users", "age", DataType::Integer, true);
-        engine
-            .apply_wal_entry_bytes(&entry.encode())
-            .expect("the change must be applied");
+        apply_sealed(&engine, &entry).expect("the change must be applied");
 
         let store = engine.get_version_store("users").unwrap();
         assert!(
@@ -8197,9 +8362,7 @@ mod tests {
         let engine = engine_with_users();
 
         let entry = add_column_entry("users", "id", DataType::Text, true);
-        let err = engine
-            .apply_wal_entry_bytes(&entry.encode())
-            .expect_err("the change must be refused");
+        let err = apply_sealed(&engine, &entry).expect_err("the change must be refused");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntrySchemaDrift { table, .. }) => {
                 assert_eq!(table, "users");
@@ -8291,9 +8454,7 @@ mod tests {
             1,
             vec![Value::text("a"), Value::integer(1)],
         );
-        engine
-            .apply_wal_entry_bytes(&entry.encode())
-            .expect("the row must be applied");
+        apply_sealed(&engine, &entry).expect("the row must be applied");
 
         let store = engine.get_version_store("users").unwrap();
         let expected = RowVersion::new(
@@ -8335,9 +8496,7 @@ mod tests {
         entry.writer_epoch = 7;
         entry.writer_lsn = 1;
 
-        let err = engine
-            .apply_wal_entry_bytes(&entry.encode())
-            .expect_err("the row must be refused");
+        let err = apply_sealed(&engine, &entry).expect_err("the row must be refused");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryDecode { table, detail }) => {
                 assert_eq!(table, "users");
@@ -8426,17 +8585,13 @@ mod tests {
         let mut first = text_key_insert(1, "a", 1);
         first.writer_epoch = 7;
         first.writer_lsn = 1;
-        engine
-            .apply_wal_entry_bytes(&first.encode())
-            .expect("the first row must be applied");
+        apply_sealed(&engine, &first).expect("the first row must be applied");
 
         // The same key, a different row id, and a later write.
         let mut second = text_key_insert(7, "a", 2);
         second.writer_epoch = 7;
         second.writer_lsn = 2;
-        engine
-            .apply_wal_entry_bytes(&second.encode())
-            .expect("the second write must be applied");
+        apply_sealed(&engine, &second).expect("the second write must be applied");
 
         let store = engine.get_version_store("users").unwrap();
         assert_eq!(
@@ -8472,17 +8627,13 @@ mod tests {
         let mut insert = text_key_insert(1, "a", 1);
         insert.writer_epoch = 7;
         insert.writer_lsn = 1;
-        engine
-            .apply_wal_entry_bytes(&insert.encode())
-            .expect("the row must be applied");
+        apply_sealed(&engine, &insert).expect("the row must be applied");
 
         // The delete names row 7, and the key says row 1.
         let mut delete = text_key_delete(7, "a", 1);
         delete.writer_epoch = 7;
         delete.writer_lsn = 2;
-        engine
-            .apply_wal_entry_bytes(&delete.encode())
-            .expect("the delete must be applied");
+        apply_sealed(&engine, &delete).expect("the delete must be applied");
 
         let store = engine.get_version_store("users").unwrap();
         assert!(store.is_deleted(1), "the row the key names must be gone");
@@ -8512,15 +8663,11 @@ mod tests {
         assert!(engine.held_writer_state(9).is_none());
 
         let first = keyed_insert_entry(7, 1, 1);
-        engine
-            .apply_wal_entry_bytes(&first.encode())
-            .expect("the first entry must be applied");
+        apply_sealed(&engine, &first).expect("the first entry must be applied");
 
         // The writer's second entry never arrives; the third does.
         let third = keyed_insert_entry(7, 3, 3);
-        engine
-            .apply_wal_entry_bytes(&third.encode())
-            .expect("the third entry must be applied");
+        apply_sealed(&engine, &third).expect("the third entry must be applied");
 
         let state = engine
             .held_writer_state(7)
@@ -8533,9 +8680,7 @@ mod tests {
 
         // And once the hole is filled, the hold is unbroken and says so.
         let second = keyed_insert_entry(7, 2, 2);
-        engine
-            .apply_wal_entry_bytes(&second.encode())
-            .expect("the second entry must be applied");
+        apply_sealed(&engine, &second).expect("the second entry must be applied");
 
         let state = engine
             .held_writer_state(7)
@@ -8568,17 +8713,14 @@ mod tests {
 
         for lsn in 3..=4 {
             let entry = keyed_insert_entry(7, lsn, lsn as i64);
-            engine
-                .apply_wal_entry_bytes(&entry.encode())
-                .expect("the entry must be applied");
+            apply_sealed(&engine, &entry).expect("the entry must be applied");
         }
         assert_eq!(engine.applied_writer_key(7), 4);
 
         // An older key, for a row the reader does not hold.
         let late = keyed_insert_entry(7, 1, 99);
-        let err = engine
-            .apply_wal_entry_bytes(&late.encode())
-            .expect_err("an entry below the watermark must be refused");
+        let err =
+            apply_sealed(&engine, &late).expect_err("an entry below the watermark must be refused");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryLsnRegression { expected, actual }) => {
                 assert_eq!(expected, 4);
@@ -8606,18 +8748,12 @@ mod tests {
         let engine = engine_with_users();
 
         let first = keyed_insert_entry(7, 1, 1);
-        engine
-            .apply_wal_entry_bytes(&first.encode())
-            .expect("the entry must be applied");
+        apply_sealed(&engine, &first).expect("the entry must be applied");
         let second = keyed_insert_entry(7, 2, 2);
-        engine
-            .apply_wal_entry_bytes(&second.encode())
-            .expect("the entry must be applied");
+        apply_sealed(&engine, &second).expect("the entry must be applied");
         assert_eq!(engine.applied_writer_key(7), 2);
 
-        engine
-            .apply_wal_entry_bytes(&first.encode())
-            .expect("a replay is not a failure");
+        apply_sealed(&engine, &first).expect("a replay is not a failure");
 
         // The watermark does not move: a replay does not advance it.
         assert_eq!(engine.applied_writer_key(7), 2);
@@ -8646,17 +8782,14 @@ mod tests {
         for lsn in 3..=7 {
             let row_id = if lsn == 3 { 1 } else { lsn as i64 };
             let entry = keyed_insert_entry(7, lsn, row_id);
-            engine
-                .apply_wal_entry_bytes(&entry.encode())
-                .expect("the entry must be applied");
+            apply_sealed(&engine, &entry).expect("the entry must be applied");
         }
         assert_eq!(engine.applied_writer_key(7), 7);
 
         // The delete carries the row's key, so that the refusal it gets is
         // about the **ordering** and not about the addressing.
         let delete = delete_entry(7, 1, 1, vec![Value::integer(1), Value::text("a")]);
-        let err = engine
-            .apply_wal_entry_bytes(&delete.encode())
+        let err = apply_sealed(&engine, &delete)
             .expect_err("a delete below the watermark must be refused");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryLsnRegression { expected, actual }) => {
@@ -8813,8 +8946,7 @@ mod tests {
         entry.writer_epoch = 7;
         entry.writer_lsn = 1;
 
-        let err = engine
-            .apply_wal_entry_bytes(&entry.encode())
+        let err = apply_sealed(&engine, &entry)
             .expect_err("an apply for a table the reader lacks must be refused");
         assert!(matches!(err, ApplyWalEntryError::Apply(_)));
 
@@ -8848,13 +8980,10 @@ mod tests {
         let engine = engine_with_users();
 
         let newer = keyed_insert(7, 5, 1, "newer");
-        engine
-            .apply_wal_entry_bytes(&newer.encode())
-            .expect("the newer entry must be applied");
+        apply_sealed(&engine, &newer).expect("the newer entry must be applied");
 
         let older = keyed_insert(7, 3, 1, "older");
-        let err = engine
-            .apply_wal_entry_bytes(&older.encode())
+        let err = apply_sealed(&engine, &older)
             .expect_err("an older key must not replace a newer version");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryLsnRegression { expected, actual }) => {
@@ -8876,14 +9005,10 @@ mod tests {
         let engine = engine_with_users();
 
         let first = keyed_insert(7, 5, 1, "same");
-        engine
-            .apply_wal_entry_bytes(&first.encode())
-            .expect("the first entry must be applied");
+        apply_sealed(&engine, &first).expect("the first entry must be applied");
 
         let second = keyed_insert(7, 5, 1, "same");
-        engine
-            .apply_wal_entry_bytes(&second.encode())
-            .expect("a replay must not be an error");
+        apply_sealed(&engine, &second).expect("a replay must not be an error");
 
         engine.close_engine().unwrap();
     }
@@ -8897,14 +9022,11 @@ mod tests {
         let engine = engine_with_users();
 
         let first = keyed_insert(7, 5, 1, "one");
-        engine
-            .apply_wal_entry_bytes(&first.encode())
-            .expect("the first entry must be applied");
+        apply_sealed(&engine, &first).expect("the first entry must be applied");
 
         let second = keyed_insert(7, 5, 1, "other");
-        let err = engine
-            .apply_wal_entry_bytes(&second.encode())
-            .expect_err("two contents at one key must be reported");
+        let err =
+            apply_sealed(&engine, &second).expect_err("two contents at one key must be reported");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryEquivocation {
                 table,
@@ -8947,14 +9069,11 @@ mod tests {
         let engine = engine_with_users();
 
         let first = keyed_insert(7, 5, 1, "one");
-        engine
-            .apply_wal_entry_bytes(&first.encode())
-            .expect("the first entry must be applied");
+        apply_sealed(&engine, &first).expect("the first entry must be applied");
 
         // The same writer position, and a different row.
         let second = keyed_insert(7, 5, 2, "two");
-        let err = engine
-            .apply_wal_entry_bytes(&second.encode())
+        let err = apply_sealed(&engine, &second)
             .expect_err("two entries at one writer position must be reported");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryEquivocation {
@@ -8990,9 +9109,7 @@ mod tests {
         let engine = engine_with_users();
 
         let first = keyed_insert(7, 5, 1, "one");
-        engine
-            .apply_wal_entry_bytes(&first.encode())
-            .expect("the first entry must be applied");
+        apply_sealed(&engine, &first).expect("the first entry must be applied");
 
         // The same entry, re-entered by a relay: a local LSN of its own and
         // the remote flag set.
@@ -9000,9 +9117,7 @@ mod tests {
         relayed.lsn = 99;
         relayed.previous_lsn = 42;
         relayed.flags.set(WalFlags::REMOTE);
-        engine
-            .apply_wal_entry_bytes(&relayed.encode())
-            .expect("a relayed copy must not be an equivocation");
+        apply_sealed(&engine, &relayed).expect("a relayed copy must not be an equivocation");
 
         engine.close_engine().unwrap();
     }
@@ -9015,15 +9130,12 @@ mod tests {
         let engine = engine_with_users();
 
         let insert = keyed_insert(7, 5, 1, "here");
-        engine
-            .apply_wal_entry_bytes(&insert.encode())
-            .expect("the insert must be applied");
+        apply_sealed(&engine, &insert).expect("the insert must be applied");
 
         // The delete carries the row's key, so that the refusal it gets is
         // about the **ordering** and not about the addressing.
         let delete = delete_entry(7, 3, 1, vec![Value::integer(1), Value::text("here")]);
-        let err = engine
-            .apply_wal_entry_bytes(&delete.encode())
+        let err = apply_sealed(&engine, &delete)
             .expect_err("an older delete must not remove a newer row");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryLsnRegression { expected, actual }) => {
@@ -9096,15 +9208,11 @@ mod tests {
         // the key it was given. Its commit marker comes with it — an
         // uncommitted transaction is not replayed, and so is not served.
         let entry = keyed_insert_entry(7, 1, 1);
-        engine
-            .apply_wal_entry_relay(&entry.encode())
-            .expect("the relayed entry must be applied");
+        relay_sealed(&engine, &entry).expect("the relayed entry must be applied");
         let mut commit = WALEntry::commit(1);
         commit.writer_epoch = 7;
         commit.writer_lsn = 2;
-        engine
-            .apply_wal_entry_relay(&commit.encode())
-            .expect("the relayed commit must be applied");
+        relay_sealed(&engine, &commit).expect("the relayed commit must be applied");
 
         let err = engine
             .read_wal_range(1, 64)
@@ -9146,15 +9254,11 @@ mod tests {
 
         // A relayed entry of writer 7, in that writer's own number space.
         let entry = keyed_insert_entry(7, 1, 1);
-        engine
-            .apply_wal_entry_relay(&entry.encode())
-            .expect("the relayed entry must be applied");
+        relay_sealed(&engine, &entry).expect("the relayed entry must be applied");
         let mut commit = WALEntry::commit(1);
         commit.writer_epoch = 7;
         commit.writer_lsn = 2;
-        engine
-            .apply_wal_entry_relay(&commit.encode())
-            .expect("the relayed commit must be applied");
+        relay_sealed(&engine, &commit).expect("the relayed commit must be applied");
 
         // The relay serves writer 7's entries, under writer 7's epoch.
         let (epoch, entries) = engine
@@ -9234,9 +9338,7 @@ mod tests {
 
         // The relay applies an entry of writer 7.
         let entry = keyed_insert_entry(7, 1, 1);
-        engine
-            .apply_wal_entry_relay(&entry.encode())
-            .expect("the relayed entry must be applied");
+        relay_sealed(&engine, &entry).expect("the relayed entry must be applied");
 
         let held = engine.held_writers();
         let epochs: Vec<u64> = held.iter().map(|(epoch, _)| *epoch).collect();
@@ -9279,9 +9381,7 @@ mod tests {
             // once it is durable there.
             for lsn in 1..=3 {
                 let entry = keyed_insert_entry(7, lsn, lsn as i64);
-                engine
-                    .apply_wal_entry_relay(&entry.encode())
-                    .expect("the entry must be applied");
+                relay_sealed(&engine, &entry).expect("the entry must be applied");
             }
             // The commit marker, as a peer's stream carries it. The reader's
             // recovery replays a transaction's entries only once it has seen
@@ -9290,9 +9390,7 @@ mod tests {
             let mut commit = WALEntry::commit(1);
             commit.writer_epoch = 7;
             commit.writer_lsn = 4;
-            engine
-                .apply_wal_entry_relay(&commit.encode())
-                .expect("the commit must be applied");
+            relay_sealed(&engine, &commit).expect("the commit must be applied");
 
             assert_eq!(engine.applied_writer_key(7), 4);
             engine.close_engine().unwrap();
@@ -9335,8 +9433,7 @@ mod tests {
         delete.writer_epoch = 7;
         delete.writer_lsn = 1;
 
-        let err = engine
-            .apply_wal_entry_bytes(&delete.encode())
+        let err = apply_sealed(&engine, &delete)
             .expect_err("a delete for a table the reader lacks must be reported");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntrySchemaDrift { table, .. }) => {
@@ -9361,8 +9458,7 @@ mod tests {
 
         // The peer writes the row the reader wrote: the same key.
         let entry = keyed_insert_entry(7, 1, 1);
-        let err = engine
-            .apply_wal_entry_bytes(&entry.encode())
+        let err = apply_sealed(&engine, &entry)
             .expect_err("a peer's row may not replace the reader's own row");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryKeyConflict { table, .. }) => {
@@ -9412,8 +9508,7 @@ mod tests {
 
         // The peer writes the same key.
         let entry = keyed_insert_entry(7, 1, 1);
-        let err = engine
-            .apply_wal_entry_bytes(&entry.encode())
+        let err = apply_sealed(&engine, &entry)
             .expect_err("a peer's row may not take back a key the reader deleted");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryKeyConflict { table, .. }) => {
@@ -9455,8 +9550,7 @@ mod tests {
 
         // The peer's row holds the key 3, and the number it would take is 3.
         let entry = keyed_insert_entry(7, 1, 3);
-        let err = engine
-            .apply_wal_entry_bytes(&entry.encode())
+        let err = apply_sealed(&engine, &entry)
             .expect_err("a peer's row may not take the reader's own number");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryKeyConflict { table, .. }) => {
@@ -9494,9 +9588,7 @@ mod tests {
             3,
             vec![Value::integer(9), Value::text("theirs")],
         );
-        engine
-            .apply_wal_entry_bytes(&first.encode())
-            .expect("the peer's row must be applied");
+        apply_sealed(&engine, &first).expect("the peer's row must be applied");
 
         let store = engine.get_version_store("users").unwrap();
         let peer_row = store.row_at_row_key(&Row::from_values(vec![
@@ -9508,9 +9600,7 @@ mod tests {
         // The peer's new row holds the key 3: the number it would take is 3,
         // and number 3 holds a row.
         let entry = keyed_insert_entry(7, 2, 3);
-        engine
-            .apply_wal_entry_bytes(&entry.encode())
-            .expect("the peer's row must be applied under a free number");
+        apply_sealed(&engine, &entry).expect("the peer's row must be applied under a free number");
 
         // Two rows, two numbers: the peer's new row did not take the old
         // one's place.
@@ -9553,9 +9643,7 @@ mod tests {
         // A relayed entry of another writer: it takes a slot in the file's
         // LSN space, and not in this node's own number space.
         let relayed = keyed_insert_entry(7, 1, 1);
-        engine
-            .apply_wal_entry_relay(&relayed.encode())
-            .expect("the relayed entry must be applied");
+        relay_sealed(&engine, &relayed).expect("the relayed entry must be applied");
 
         // The node's own writer: the cut it advertises is its own position.
         let state = engine
@@ -9590,9 +9678,7 @@ mod tests {
 
         // The writer's row, at the writer's key 5.
         let first = keyed_insert_entry(7, 5, 1);
-        engine
-            .apply_wal_entry_bytes(&first.encode())
-            .expect("the first entry must be applied");
+        apply_sealed(&engine, &first).expect("the first entry must be applied");
 
         let store = engine.get_version_store("users").unwrap();
         assert_eq!(store.installed_ordering_key(1), Some((7, 5)));
@@ -9600,9 +9686,7 @@ mod tests {
         // The same content again, at the writer's key 7: the row does not
         // change, and the reader's statement about it must.
         let second = keyed_insert_entry(7, 7, 1);
-        engine
-            .apply_wal_entry_bytes(&second.encode())
-            .expect("the second entry must be applied");
+        apply_sealed(&engine, &second).expect("the second entry must be applied");
         assert_eq!(
             store.installed_ordering_key(1),
             Some((7, 7)),
@@ -9619,8 +9703,7 @@ mod tests {
         );
         older.writer_epoch = 7;
         older.writer_lsn = 6;
-        let err = engine
-            .apply_wal_entry_bytes(&older.encode())
+        let err = apply_sealed(&engine, &older)
             .expect_err("an older key must not replace a newer version");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryLsnRegression { expected, actual }) => {
@@ -9656,13 +9739,9 @@ mod tests {
 
         // The run opens at the writer's key 3.
         let first = keyed_insert_entry(7, 3, 3);
-        engine
-            .apply_wal_entry_bytes(&first.encode())
-            .expect("the first entry must be applied");
+        apply_sealed(&engine, &first).expect("the first entry must be applied");
         let second = keyed_insert_entry(7, 4, 4);
-        engine
-            .apply_wal_entry_bytes(&second.encode())
-            .expect("the second entry must be applied");
+        apply_sealed(&engine, &second).expect("the second entry must be applied");
 
         {
             let keys = engine.applied_keys.lock().unwrap();
@@ -9671,9 +9750,7 @@ mod tests {
 
         // A key below the run's opening arrives.
         let below = keyed_insert_entry(7, 2, 2);
-        let err = engine
-            .apply_wal_entry_bytes(&below.encode())
-            .expect_err("a key below the run is refused");
+        let err = apply_sealed(&engine, &below).expect_err("a key below the run is refused");
         match err {
             ApplyWalEntryError::Apply(Error::WalEntryLsnRegression { actual, .. }) => {
                 assert_eq!(actual, 2)
@@ -9856,9 +9933,7 @@ mod tests {
         );
         entry.writer_epoch = 7;
         entry.writer_lsn = 95;
-        engine
-            .apply_wal_entry_bytes(&entry.encode())
-            .expect("the newer write must be applied");
+        apply_sealed(&engine, &entry).expect("the newer write must be applied");
 
         // The reader holds the newer content.
         let held = store
@@ -9899,9 +9974,7 @@ mod tests {
         // commit that could not see it would replace it all the same.
         let mut entry = keyed_insert_entry(7, 1, 1);
         entry.txn_id = 1_000_000_000;
-        engine
-            .apply_wal_entry_bytes(&entry.encode())
-            .expect("the peer's row must be applied");
+        apply_sealed(&engine, &entry).expect("the peer's row must be applied");
 
         let store = engine.get_version_store("users").unwrap();
         assert_eq!(
@@ -9944,7 +10017,7 @@ mod tests {
             let engine = engine.clone();
             handles.push(std::thread::spawn(move || {
                 let entry = keyed_insert_entry(7, lsn, 1);
-                let _ = engine.apply_wal_entry_bytes(&entry.encode());
+                let _ = apply_sealed(&engine, &entry);
             }));
         }
         for handle in handles {
@@ -10112,9 +10185,7 @@ mod tests {
         // reader advertises, and newer than the row's own key of 5.
         let mut entry = delete_entry(7, 95, 1, vec![Value::integer(1), Value::text("old")]);
         entry.writer_epoch = 7;
-        engine
-            .apply_wal_entry_bytes(&entry.encode())
-            .expect("the delete must be applied");
+        apply_sealed(&engine, &entry).expect("the delete must be applied");
 
         assert!(
             store.is_deleted(held),
@@ -10141,16 +10212,13 @@ mod tests {
         for epoch in 1..=cap as u64 {
             let mut entry = keyed_insert(epoch, 1, epoch as i64, "row");
             entry.writer_epoch = epoch;
-            engine
-                .apply_wal_entry_bytes(&entry.encode())
-                .expect("the writes must be applied");
+            apply_sealed(&engine, &entry).expect("the writes must be applied");
         }
 
         // And the next epoch is refused, and the refusal says why.
         let mut entry = keyed_insert(cap as u64 + 1, 1, (cap + 1) as i64, "row");
         entry.writer_epoch = cap as u64 + 1;
-        let err = engine
-            .apply_wal_entry_bytes(&entry.encode())
+        let err = apply_sealed(&engine, &entry)
             .expect_err("the reader tracks a bounded number of writers");
         assert!(
             err.to_string().contains("writers"),
@@ -10184,9 +10252,7 @@ mod tests {
 
         // The run opens at the writer's key 10.
         let insert = keyed_insert(7, 10, 1, "row");
-        engine
-            .apply_wal_entry_bytes(&insert.encode())
-            .expect("the write must be applied");
+        apply_sealed(&engine, &insert).expect("the write must be applied");
         assert_eq!(
             engine.applied_keys.lock().unwrap().watermark(7),
             10,
@@ -10197,9 +10263,8 @@ mod tests {
         // opening, and the reader has never applied it.
         let mut delete = delete_entry(7, 5, 1, vec![Value::integer(1), Value::text("row")]);
         delete.writer_epoch = 7;
-        let err = engine
-            .apply_wal_entry_bytes(&delete.encode())
-            .expect_err("the delete is below the run's opening");
+        let err =
+            apply_sealed(&engine, &delete).expect_err("the delete is below the run's opening");
         assert!(
             err.to_string().contains("not above the applied watermark"),
             "the refusal must say why: {err}"
@@ -10243,9 +10308,7 @@ mod tests {
 
         // The run opens at the writer's key 10.
         let insert = keyed_insert(7, 10, 1, "row");
-        engine
-            .apply_wal_entry_bytes(&insert.encode())
-            .expect("the write must be applied");
+        apply_sealed(&engine, &insert).expect("the write must be applied");
         assert_eq!(
             engine.applied_keys.lock().unwrap().watermark(7),
             10,
@@ -10255,9 +10318,7 @@ mod tests {
         // A delete for a key the reader does not hold, at the writer's key 5.
         let mut delete = delete_entry(7, 5, 99, vec![Value::integer(99), Value::text("row")]);
         delete.writer_epoch = 7;
-        let err = engine
-            .apply_wal_entry_bytes(&delete.encode())
-            .expect_err("the reader does not hold that key");
+        let err = apply_sealed(&engine, &delete).expect_err("the reader does not hold that key");
         assert!(
             err.to_string().contains("does not hold"),
             "the refusal must say why: {err}"
@@ -10307,8 +10368,7 @@ mod tests {
         // The peer's write names that key: it is refused, because a peer's
         // write may not replace a row the reader wrote.
         let entry = keyed_insert_entry(7, 5, 1);
-        let err = engine
-            .apply_wal_entry_bytes(&entry.encode())
+        let err = apply_sealed(&engine, &entry)
             .expect_err("a peer's write may not replace the reader's own row");
         assert!(
             err.to_string().contains("may not replace"),
