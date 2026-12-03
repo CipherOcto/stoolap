@@ -1926,6 +1926,33 @@ impl MVCCEngine {
                                     );
                                     if !at_the_installed_key && !installed_is_older {
                                         if !store.is_deleted(target_row_id) {
+                                            // And when the key is **below** the
+                                            // run the reader opened, the
+                                            // refusal is not the end of it:
+                                            // the reader's own opening was
+                                            // too high, the keys between are a
+                                            // hole the reader did not know it
+                                            // had, and the hole is named and
+                                            // the watermark drops below it.
+                                            //
+                                            // The **delete** says this as
+                                            // loudly as the insert does: a
+                                            // delete the reader refused
+                                            // without naming the hole is a
+                                            // delete that is never asked for
+                                            // again, and the row the writer
+                                            // deleted stays alive for good.
+                                            //
+                                            // See RFC-0978 §The requirements,
+                                            // R4, R10 and R17.
+                                            {
+                                                let mut keys = self.applied_keys.lock().unwrap();
+                                                keys.observe_below_base(
+                                                    entry.writer_epoch,
+                                                    entry.writer_lsn,
+                                                    false,
+                                                );
+                                            }
                                             return Err(Error::WalEntryLsnRegression {
                                                 expected: watermark,
                                                 actual: entry.writer_lsn,
@@ -5746,10 +5773,26 @@ impl MVCCEngine {
         // The reader's watermark is the cut — never the writer's current LSN.
         // The gap between the cut and the writer's current LSN is
         // re-requestable.
-        self.applied_keys
-            .lock()
-            .unwrap()
-            .install_cut(writer_epoch, cut);
+        //
+        // The **writer** is bounded like any other: the epoch arrives from
+        // the peer, and a peer that named a new epoch on every snapshot
+        // would make the reader hold a row of state for every epoch it
+        // never saw. The install is refused rather than half-done.
+        //
+        // See RFC-0978 §The requirements, R9, R13 and R24.
+        {
+            let mut keys = self.applied_keys.lock().unwrap();
+            if keys.tracks_too_many_writers(writer_epoch) {
+                return Err(Error::WalEntryTooManyWriters {
+                    tracked: crate::storage::mvcc::applied_keys::MAX_TRACKED_EPOCHS,
+                    detail: format!(
+                        "the snapshot names writer epoch {writer_epoch}, which this reader does \
+                         not track"
+                    ),
+                });
+            }
+            keys.install_cut(writer_epoch, cut);
+        }
 
         Ok(install)
     }
@@ -9890,6 +9933,63 @@ mod tests {
             "the reader tracks a bounded number of writers"
         );
         assert!(keys.base(cap as u64 + 1).is_none(), "and it is not tracked");
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A peer's **delete** below the run's opening is not lost.
+    ///
+    /// The delete is refused, and the refusal names the hole the reader did
+    /// not know it had: the run opens lower and the watermark drops below
+    /// it. A delete refused without naming the hole is a delete that is
+    /// never asked for again, and the row the writer deleted stays alive for
+    /// good.
+    ///
+    /// See RFC-0978 §The requirements, R4, R10 and R17.
+    #[test]
+    fn a_delete_below_the_runs_opening_names_the_hole() {
+        let engine = engine_with_users();
+
+        // The run opens at the writer's key 10.
+        let insert = keyed_insert(7, 10, 1, "row");
+        engine
+            .apply_wal_entry_bytes(&insert.encode())
+            .expect("the write must be applied");
+        assert_eq!(
+            engine.applied_keys.lock().unwrap().watermark(7),
+            10,
+            "the reader holds the writer's state at 10"
+        );
+
+        // A delete for the same row, at the writer's key 5: below the run's
+        // opening, and the reader has never applied it.
+        let mut delete = delete_entry(7, 5, 1, vec![Value::integer(1), Value::text("row")]);
+        delete.writer_epoch = 7;
+        let err = engine
+            .apply_wal_entry_bytes(&delete.encode())
+            .expect_err("the delete is below the run's opening");
+        assert!(
+            err.to_string().contains("not above the applied watermark"),
+            "the refusal must say why: {err}"
+        );
+
+        // The hole is named, and the watermark drops below it: the reader
+        // does not claim to hold the writer's state above a hole it has just
+        // discovered.
+        let keys = engine.applied_keys.lock().unwrap();
+        assert_eq!(
+            keys.watermark(7),
+            4,
+            "the watermark sits below the hole the reader has found"
+        );
+        assert!(
+            keys.missing(7).contains(&5),
+            "the delete is one of the entries to ask for again"
+        );
+        assert!(
+            !keys.is_contiguous(7),
+            "the reader does not hold the writer's state at 10"
+        );
 
         engine.close_engine().unwrap();
     }
