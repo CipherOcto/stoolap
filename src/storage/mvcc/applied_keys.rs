@@ -428,6 +428,19 @@ impl AppliedKeys {
         if lsn == 0 || lsn >= base {
             return false;
         }
+        // A key **below a cut** is carried by the snapshot, and it is not a
+        // hole: the snapshot holds it already. And the cut is a floor that
+        // does not move — a key below it must not open the run lower, or
+        // the watermark would drop below a cut the snapshot installed, and
+        // the hole it named could never close, because every key below the
+        // cut is a replay.
+        //
+        // See RFC-0978 §The requirements, R10 and R13.
+        if let Some(cut) = self.cuts.get(&epoch).copied() {
+            if lsn <= cut {
+                return false;
+            }
+        }
         // The gap between the key and the run's opening is bounded by the
         // peer: the peer chose both ends of it. A peer must not be able to
         // make the reader name a million holes by choosing two numbers.
@@ -892,5 +905,32 @@ mod tests {
             !keys.is_contiguous(1),
             "the reader does not hold the state above a hole it has found"
         );
+    }
+
+    #[test]
+    fn a_key_below_a_snapshot_cut_is_not_a_hole() {
+        // The snapshot carries every key up to the cut, so a key below the
+        // cut is a replay and not a hole — and the cut is a floor that does
+        // not move. A run that opened below the cut would name a hole that
+        // could never close, because every key below the cut is a replay.
+        //
+        // See RFC-0978 §The requirements, R10 and R13.
+        let mut keys = AppliedKeys::default();
+        keys.install_cut(1, 100);
+        assert_eq!(keys.watermark(1), 100);
+
+        // A key below the cut, offered directly.
+        assert!(
+            !keys.observe_below_base(1, 50, false),
+            "the key below the cut does not open the run lower"
+        );
+        assert_eq!(keys.base(1), Some(100), "the run does not open lower");
+        assert_eq!(keys.watermark(1), 100, "the watermark does not drop");
+
+        // And through the ordinary path.
+        assert_eq!(keys.observe(1, 50), KeyOutcome::Replay);
+        assert_eq!(keys.watermark(1), 100);
+        assert!(keys.is_contiguous(1));
+        assert!(keys.missing(1).is_empty());
     }
 }
