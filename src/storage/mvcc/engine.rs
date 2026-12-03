@@ -1851,6 +1851,7 @@ impl MVCCEngine {
                                                         false,
                                                     );
                                                 }
+                                                self.record_missing_position(&entry);
                                                 return Err(Error::WalEntryDecode {
                                                     table: table_name,
                                                     detail: "the delete names a key the \

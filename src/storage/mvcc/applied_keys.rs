@@ -33,7 +33,6 @@
 //!
 //! See RFC-0978 §The requirements, R3, R10, R14, R19 and R20.
 
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 /// The most holes a run may name at once.
 ///
@@ -156,11 +155,45 @@ impl AppliedKeys {
         self.track_writer(epoch);
         // The first key this reader applies for this writer opens the run.
         // Everything after it is measured against that base.
-        if let Entry::Vacant(base) = self.base.entry(epoch) {
-            base.insert(lsn);
-            self.contiguous.insert(epoch, lsn);
+        //
+        // But the run does not open **above a hole the reader already
+        // knows about**: a position the reader refused and named is a
+        // position it does not hold, and the run opens at the lowest of
+        // them, so the reader's watermark does not claim a state it does
+        // not have.
+        //
+        // See RFC-0978 §The requirements, R10 and R17.
+        if !self.base.contains_key(&epoch) {
+            let lowest_hole = self.lowest_hole(epoch);
+            let opening = match lowest_hole {
+                Some(hole) if hole < lsn => hole,
+                _ => lsn,
+            };
+            self.base.insert(epoch, opening);
+            // The reader holds the key it applies now, so the run starts
+            // there — unless the run had to open **below** a hole it knows
+            // about, in which case the reader holds nothing above that hole
+            // yet.
+            self.contiguous.insert(
+                epoch,
+                if opening < lsn {
+                    opening.saturating_sub(1)
+                } else {
+                    lsn
+                },
+            );
             self.highest.insert(epoch, lsn);
-            return KeyOutcome::Applied;
+            if lowest_hole == Some(lsn) {
+                // The key the reader applies now is the hole it named: the
+                // hole closes.
+                self.clear_hole(epoch, lsn);
+                self.advance(epoch);
+            }
+            return if opening < lsn {
+                KeyOutcome::Gap
+            } else {
+                KeyOutcome::Applied
+            };
         }
 
         let contiguous = self.contiguous.get(&epoch).copied().unwrap_or(0);
@@ -465,6 +498,29 @@ impl AppliedKeys {
             return;
         }
         self.missing.entry(epoch).or_default().insert(lsn);
+    }
+
+    /// The lowest position the reader knows it is **missing** for a writer.
+    ///
+    /// A named hole and a wide hole both count: the reader does not hold
+    /// what it has not applied.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R17.
+    fn lowest_hole(&self, epoch: u64) -> Option<u64> {
+        let named = self
+            .missing
+            .get(&epoch)
+            .and_then(|m| m.iter().next().copied());
+        let ranged = self
+            .holes
+            .get(&epoch)
+            .and_then(|ranges| ranges.first().map(|(start, _)| *start));
+        match (named, ranged) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     /// Whether the reader already tracks as many **writers** as it will.
@@ -1085,5 +1141,28 @@ mod tests {
 
         // A writer the reader already tracks is never refused.
         assert!(!keys.tracks_too_many_writers(1));
+    }
+
+    #[test]
+    fn the_run_does_not_open_above_a_hole_the_reader_knows() {
+        // A position the reader refused and named is a position it does not
+        // hold, so the run does not open above it: the reader's watermark
+        // does not claim a state the reader does not have.
+        let mut keys = AppliedKeys::default();
+
+        // The peer's first entry is refused, and the position is named.
+        keys.record_missing(1, 5);
+        assert!(keys.tracked_writers() <= MAX_TRACKED_EPOCHS);
+
+        // The next entry is applied, and the run opens below the hole.
+        assert_eq!(keys.observe(1, 6), KeyOutcome::Gap);
+        assert_eq!(keys.watermark(1), 4);
+        assert!(!keys.is_contiguous(1));
+
+        // And when the hole is filled, the run closes over it.
+        assert_eq!(keys.observe(1, 5), KeyOutcome::Applied);
+        assert_eq!(keys.watermark(1), 6);
+        assert!(keys.missing(1).is_empty());
+        assert!(keys.is_contiguous(1));
     }
 }
