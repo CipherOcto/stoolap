@@ -5547,6 +5547,23 @@ impl VersionStore {
         installed.is_deleted() == version.is_deleted() && installed.data == version.data
     }
 
+    /// The **installed version** of the row at `row_id`: the version the
+    /// store holds now, with the write's ordering key and the row's origin.
+    ///
+    /// The installed version is read from the **version chain**, never from
+    /// the arena: the arena holds the row's bytes, not the order they sit
+    /// in. It is the row as the reader holds it — including a tombstone,
+    /// because "the row is gone" is a fact the reader holds.
+    ///
+    /// This is what a reader-state read answers with: the row the reader
+    /// holds under a key, and the key of the write that put it there.
+    ///
+    /// See RFC-0978 §The requirements, R3, R12 and R17.
+    pub fn installed_version(&self, row_id: i64) -> Option<RowVersion> {
+        let versions = self.versions.read();
+        versions.get(row_id).map(|chain| chain.version.clone())
+    }
+
     /// Whether the row is already deleted.
     ///
     /// A delete's content is the fact that the row is gone, and this is the

@@ -57,10 +57,11 @@ use parking_lot::Mutex;
 use octo_sync::adapter::{DatabaseSyncAdapter, SnapshotSegment as AdapterSegment};
 use octo_sync::error::SyncError;
 use octo_sync::types::{
-    BatchApplyFailure, BatchApplyOutcome, Lsn, MissionId, NodeId, SegmentIndex, ServedRange,
-    TableId, WalGap, WalRange, WriterEpoch, WriterState,
+    BatchApplyFailure, BatchApplyOutcome, Lsn, MissionId, NodeId, ReaderRow, RowOrigin, RowValue,
+    SegmentIndex, ServedRange, TableId, WalGap, WalRange, WriterEpoch, WriterState,
 };
 
+use crate::core::Value;
 use crate::storage::mvcc::engine::{ApplyWalEntryError, MVCCEngine};
 use crate::storage::mvcc::wal_manager;
 
@@ -380,6 +381,44 @@ fn map_apply_cause(cause: crate::core::Error) -> SyncError {
     }
 }
 
+/// The substrate's value for the trait's value.
+///
+/// The trait's value is the smallest set that covers what a replicated apply
+/// carries, and this is the mapping into the substrate's own value type. A
+/// value the substrate holds that the trait does not name is **reported**,
+/// not dropped: a reader that cannot say what it holds cannot claim to hold
+/// the writer's state.
+fn substrate_value(value: &RowValue) -> Value {
+    match value {
+        RowValue::Null => Value::null_unknown(),
+        RowValue::Bool(value) => Value::boolean(*value),
+        RowValue::Int(value) => Value::integer(*value),
+        RowValue::Float(value) => Value::float(*value),
+        RowValue::Text(value) => Value::text(value.clone()),
+        RowValue::Bytes(value) => Value::blob(value.clone()),
+    }
+}
+
+/// The trait's value for the substrate's value.
+///
+/// `None` for a value the trait does not name: the substrate holds values
+/// the trait's value type does not cover, and a row that holds one is
+/// reported rather than read as something else.
+fn trait_value(value: &Value) -> Option<RowValue> {
+    match value {
+        Value::Null(_) => Some(RowValue::Null),
+        Value::Integer(value) => Some(RowValue::Int(*value)),
+        Value::Float(value) => Some(RowValue::Float(*value)),
+        Value::Text(value) => Some(RowValue::Text(value.to_string())),
+        Value::Boolean(value) => Some(RowValue::Bool(*value)),
+        Value::Blob(value) => Some(RowValue::Bytes(value.to_vec())),
+        // A timestamp, an extension value and a decimal are values the
+        // trait's value type does not name. The row is reported, not read
+        // as something it is not.
+        _ => None,
+    }
+}
+
 /// Reverse-lookup: find the table name for a given `TableId`.
 ///
 /// Uses a lazy-initialized cache (`table_id_cache`) to avoid O(n) scans
@@ -528,6 +567,72 @@ impl DatabaseSyncAdapter for StoolapAdapter {
                 holds_state: state.holds_state,
             })
             .collect())
+    }
+
+    fn reader_row(
+        &self,
+        table_id: TableId,
+        key_values: &[RowValue],
+    ) -> Result<Option<ReaderRow>, SyncError> {
+        // The reader's own state, read **by key**.
+        //
+        // The row is found through the key index — the same index the
+        // replicated apply addresses a row by — and the row that comes back
+        // is the installed version: the row as this reader holds it, with
+        // the writer's key of the write that put it there and its origin.
+        //
+        // The answer is about the **key**, not about a row number: a reader
+        // that could only be asked by row number could not say which rows it
+        // holds, and the contract's vectors are written over a text key
+        // precisely so that the two questions differ.
+        //
+        // See RFC-0978 §The requirements, R1, R3, R12 and R17.
+        let engine = self.engine.lock().clone();
+        let Some(table_name) = find_table_name_by_id(&engine, &self.table_id_cache, table_id)
+        else {
+            // The reader has no table of that id. That is the absence of a
+            // row, not a failure: the reader holds nothing under that key.
+            return Ok(None);
+        };
+        let store = engine
+            .get_version_store(&table_name)
+            .map_err(|e| SyncError::SchemaDrift {
+                table: table_name.clone(),
+                reason: e.to_string(),
+            })?;
+
+        let keys: Vec<Value> = key_values.iter().map(substrate_value).collect();
+        let Some(row_id) = store.row_at_key(&keys) else {
+            // No row holds that key. The reader holds nothing under it.
+            return Ok(None);
+        };
+        let Some(installed) = store.installed_version(row_id) else {
+            return Ok(None);
+        };
+
+        let mut values = Vec::with_capacity(installed.data.len());
+        for value in installed.data.iter() {
+            let Some(value) = trait_value(value) else {
+                return Err(SyncError::ReaderStateUnavailable {
+                    reason: format!(
+                        "the row in table '{table_name}' holds a value the trait does not name, \
+                         and the reader cannot state what it holds"
+                    ),
+                });
+            };
+            values.push(value);
+        }
+
+        Ok(Some(ReaderRow {
+            values,
+            origin: match installed.origin {
+                crate::storage::mvcc::version_store::RowOrigin::Local => RowOrigin::Local,
+                crate::storage::mvcc::version_store::RowOrigin::Replicated => RowOrigin::Peer,
+            },
+            writer_epoch: installed.writer_epoch,
+            ordering_key: installed.ordering_key,
+            deleted: installed.is_deleted(),
+        }))
     }
 
     fn current_lsn(&self) -> Result<Lsn, SyncError> {
@@ -934,6 +1039,51 @@ mod tests {
         let mut n = [0u8; 32];
         n[0] = 0xCD;
         n
+    }
+
+    /// The reader states the row it holds under a **key**.
+    ///
+    /// The read is by key and not by row number: the row the reader holds
+    /// is found through the key index, and the answer carries the row's
+    /// origin — the row came from a peer — and the writer's key of the write
+    /// that produced it.
+    ///
+    /// See RFC-0978 §The requirements, R1, R3 and R17.
+    #[test]
+    fn the_reader_states_the_row_it_holds_under_a_key() {
+        let engine = Arc::new(engine_with_users());
+        let adapter = adapter_with_key(Arc::clone(&engine));
+        adapter
+            .apply_wal_entry(&keyed_insert(7, 3, 1))
+            .expect("the entry must be applied");
+
+        let row = adapter
+            .reader_row(table_id_for_name("users"), &[RowValue::Int(1)])
+            .expect("the reader's state must be readable")
+            .expect("the reader holds the row it applied");
+
+        assert_eq!(
+            row.values,
+            vec![RowValue::Int(1), RowValue::Text("a".to_string())],
+            "the row is the row the writer wrote"
+        );
+        assert_eq!(
+            row.origin,
+            RowOrigin::Peer,
+            "the reader holds a peer's row, and does not claim to have written it"
+        );
+        assert_eq!(row.writer_epoch, 7);
+        assert_eq!(row.ordering_key, 3);
+        assert!(!row.deleted);
+
+        // A key the reader holds nothing under is the absence of a row.
+        assert!(
+            adapter
+                .reader_row(table_id_for_name("users"), &[RowValue::Int(2)])
+                .unwrap()
+                .is_none(),
+            "the reader holds no row under a key it never received"
+        );
     }
 
     #[test]
