@@ -58,7 +58,8 @@ use octo_sync::adapter::{DatabaseSyncAdapter, SnapshotSegment as AdapterSegment}
 use octo_sync::error::SyncError;
 use octo_sync::types::{
     BatchApplyFailure, BatchApplyOutcome, Lsn, MissionId, NodeId, ReaderRow, RowOrigin, RowValue,
-    SegmentIndex, ServedRange, TableId, WalGap, WalRange, WriterEpoch, WriterState,
+    SegmentIndex, ServedRange, SnapshotInstallOutcome, SnapshotSet, TableId, WalGap, WalRange,
+    WriterEpoch, WriterState,
 };
 
 use crate::core::Value;
@@ -381,6 +382,35 @@ fn map_apply_cause(cause: crate::core::Error) -> SyncError {
     }
 }
 
+/// Map one substrate refusal of a snapshot install onto the wire code that
+/// names it.
+///
+/// The install's refusals are the apply's refusals — a drift, a table the
+/// reader does not have, a row the reader wrote — and they get the same
+/// codes, so a caller can act on them the same way.
+///
+/// See RFC-0978 §The requirements, R9 and R13.
+fn map_snapshot_install_error(cause: crate::core::Error) -> SyncError {
+    use crate::core::Error;
+
+    match cause {
+        // The reader's schema does not match the segment's.
+        Error::WalEntrySchemaDrift { table, detail } => SyncError::SchemaDrift {
+            table,
+            reason: detail,
+        },
+        // The engine's state is not a refusal: the database is not ready to
+        // take the snapshot, and the peer retries.
+        Error::EngineNotOpen => SyncError::BackendNotReady("the engine is not open".to_string()),
+        // Anything else is the engine's own refusal, and it is reported with
+        // its reason rather than flattened into a code that means something
+        // else.
+        other => SyncError::WalAppendFail {
+            reason: format!("the snapshot could not be installed: {other}"),
+        },
+    }
+}
+
 /// The substrate's value for the trait's value.
 ///
 /// The trait's value is the smallest set that covers what a replicated apply
@@ -633,6 +663,37 @@ impl DatabaseSyncAdapter for StoolapAdapter {
             ordering_key: installed.ordering_key,
             deleted: installed.is_deleted(),
         }))
+    }
+
+    fn install_snapshot(&self, set: &SnapshotSet) -> Result<SnapshotInstallOutcome, SyncError> {
+        // The install into a **live** reader, and the rules it follows are
+        // the contract's: the rows go in by **key** and take the reader's
+        // own numbers, a row the reader wrote is left alone, every table of
+        // the set shares one cut, and the watermark afterwards is that cut.
+        //
+        // See RFC-0978 §The requirements, R1, R6, R13 and R22.
+        let engine = self.engine.lock().clone();
+        let mut segments = Vec::with_capacity(set.segments.len());
+        for segment in &set.segments {
+            // The table's name, when the reader already has the table: the
+            // install checks it against the segment's own schema, and a
+            // segment for another table is a drift. When the reader does not
+            // have the table yet, the segment names itself.
+            let expected = find_table_name_by_id(&engine, &self.table_id_cache, segment.table_id);
+            segments.push((expected, segment.payload.clone()));
+        }
+        let install = engine
+            .install_snapshot_bytes(&segments, set.cut, set.writer_epoch)
+            .map_err(map_snapshot_install_error)?;
+        Ok(SnapshotInstallOutcome {
+            tables: install
+                .tables
+                .iter()
+                .map(|name| table_id_for_name(name))
+                .collect(),
+            rows: install.rows,
+            cut: install.cut,
+        })
     }
 
     fn current_lsn(&self) -> Result<Lsn, SyncError> {
