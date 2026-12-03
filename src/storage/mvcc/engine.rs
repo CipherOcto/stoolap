@@ -5402,6 +5402,11 @@ impl MVCCEngine {
         let mut relay_flags = wal_entry.flags;
         relay_flags.set(WalFlags::REMOTE);
         wal_entry.flags = relay_flags;
+        // The entry's transaction id, taken before the entry is moved into
+        // the append. The commit below is written for **this** transaction:
+        // the peer sent the entry, the reader applied it, and the reader's
+        // log says so.
+        let txn_id = wal_entry.txn_id;
         if let Some(pm) = self.persistence.as_ref().as_ref() {
             if pm.is_enabled() {
                 // Assign a new local LSN and persist to WAL files.
@@ -5422,6 +5427,29 @@ impl MVCCEngine {
                     return Err(ApplyWalEntryError::Apply(Error::WalAppendFailed(format!(
                         "the entry is in memory but neither durable nor readable by \
                              read_wal_range: {e}"
+                    ))));
+                }
+                // The entry is durable, and it is **committed**.
+                //
+                // The commit marker is what makes the entry survive a
+                // restart. The recovery replays the entries of committed
+                // transactions and skips the rest, and a relayed entry
+                // carries the **peer's** transaction id: without a marker
+                // for it, the recovery treats the entry as in-doubt and
+                // skips it. The reader would then lose the peer's rows and
+                // its watermark on every restart, and it would ask the peer
+                // for the whole run again — the reader's statement about what
+                // it holds would be true of nothing.
+                //
+                // The peer's bytes are untouched: the marker is a **separate**
+                // entry, and the check a peer signed still covers the bytes
+                // that were stored.
+                //
+                // See RFC-0978 §The requirements, R14 and R16.
+                if let Err(e) = pm.record_commit(txn_id) {
+                    return Err(ApplyWalEntryError::Apply(Error::WalAppendFailed(format!(
+                        "the entry is durable but its commit was not recorded, so a restart \
+                             would not replay it: {e}"
                     ))));
                 }
                 // The entry is durable now. The watermark advances.
@@ -5918,6 +5946,83 @@ impl MVCCEngine {
             .install_cut(writer_epoch, cut);
 
         Ok(install)
+    }
+
+    /// Install a snapshot set whose segments arrive as **bytes**.
+    ///
+    /// The segments of a set are the writer's files, and the reader cannot
+    /// open a path on the writer's machine: the segments travel as bytes.
+    /// Each is written to a temporary file, and the install reads that.
+    ///
+    /// The table a segment belongs to is read from the segment **itself**:
+    /// the segment carries the schema, and the schema carries the table's
+    /// name. The caller's name, when it has one, is checked against it — a
+    /// segment for another table is a drift, not something to install
+    /// quietly.
+    ///
+    /// See RFC-0978 §The requirements, R8 and R13.
+    pub fn install_snapshot_bytes(
+        &self,
+        segments: &[(Option<String>, Vec<u8>)],
+        cut: u64,
+        writer_epoch: u64,
+    ) -> Result<SnapshotInstall> {
+        if !self.is_open() {
+            return Err(Error::EngineNotOpen);
+        }
+        if segments.is_empty() {
+            return Err(Error::internal(
+                "install_snapshot_bytes: no segments to install",
+            ));
+        }
+        let pm = match self.persistence.as_ref() {
+            Some(pm) if pm.is_enabled() => pm,
+            _ => {
+                return Err(Error::internal(
+                    "install_snapshot_bytes requires persistence to be enabled",
+                ));
+            }
+        };
+
+        // The reader's copy of the writer's bytes, for as long as the
+        // install reads them.
+        let temp_dir = pm.path().join("snapshot-install");
+        std::fs::create_dir_all(&temp_dir)
+            .map_err(|e| Error::internal(format!("failed to create the install directory: {e}")))?;
+
+        let mut resolved: Vec<(String, std::path::PathBuf)> = Vec::new();
+        for (index, (expected_name, payload)) in segments.iter().enumerate() {
+            let path = temp_dir.join(format!("segment-{index}.bin"));
+            std::fs::write(&path, payload)
+                .map_err(|e| Error::internal(format!("failed to write the segment: {e}")))?;
+            let reader = match super::snapshot::SnapshotReader::open(&path) {
+                Ok(reader) => reader,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+            };
+            let table_name = reader.schema().table_name.clone();
+            if let Some(expected) = expected_name {
+                if !expected.eq_ignore_ascii_case(&table_name) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(Error::WalEntrySchemaDrift {
+                        table: expected.clone(),
+                        detail: format!("the segment is the table '{table_name}'"),
+                    });
+                }
+            }
+            resolved.push((table_name, path));
+        }
+
+        let install = self.install_snapshot_set(&resolved, cut, writer_epoch);
+        // The temporary files go away either way: they are the reader's copy
+        // of the writer's bytes, and the install has read them.
+        for (_, path) in &resolved {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_dir(&temp_dir);
+        install
     }
 
     /// Create a per-table snapshot. Mirrors `create_snapshot` for one table.

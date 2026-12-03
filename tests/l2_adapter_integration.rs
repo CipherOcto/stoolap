@@ -971,3 +971,169 @@ fn l2_t18_the_writers_position_survives_a_restart() {
         range.gaps
     );
 }
+
+// ── L2-T19: a relayed entry survives a restart ───────────────────────────
+
+/// A relayed entry survives a restart, and the reader's watermark with it.
+///
+/// The reader puts the peer's entry into its own log, and a restart
+/// replays that log. The recovery replays the entries of **committed**
+/// transactions and skips the rest, and a relayed entry carries the
+/// **peer's** transaction id — so without a commit marker for it in the
+/// reader's log, the recovery treats the entry as in-doubt and skips it.
+/// The reader would then lose the peer's row **and** its watermark on
+/// every restart, and it would ask the peer for the whole run again.
+///
+/// The watermark is rebuilt from the reader's own log, not from a side
+/// file: the log is what the reader already writes, and a second file
+/// would be a second thing that can be lost.
+///
+/// See RFC-0978 §The requirements, R14 and R16.
+#[test]
+fn l2_t19_a_relayed_entry_survives_a_restart() {
+    use octo_sync::types::RowValue;
+    use stoolap::sync_adapter::table_id_for_name;
+
+    let tmp = TempDir::new().expect("create temp dir");
+    let db_path = tmp.path().join("reader.db");
+
+    {
+        let engine = Arc::new({
+            let engine = MVCCEngine::new(Config::with_path(db_path.to_string_lossy().into_owned()));
+            engine.open_engine().expect("open engine");
+            engine
+        });
+        {
+            let executor = Executor::new(Arc::clone(&engine));
+            executor
+                .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+                .expect("CREATE");
+        }
+        let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+        adapter
+            .apply_wal_entry(&seal(&replicated_insert(1, "theirs", 7, 1)))
+            .expect("the peer's entry applies");
+
+        let held = adapter
+            .held_writer_state(7)
+            .expect("the reader's state is readable")
+            .expect("the reader holds the writer");
+        assert_eq!(held.held_lsn, 1, "the watermark is the writer's key");
+
+        engine.close_engine().expect("close");
+    }
+
+    // The reader restarts: the same file, opened again.
+    let engine = Arc::new({
+        let engine = MVCCEngine::new(Config::with_path(db_path.to_string_lossy().into_owned()));
+        engine.open_engine().expect("reopen engine");
+        engine
+    });
+    let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+
+    let held = adapter
+        .held_writer_state(7)
+        .expect("the reader's state is readable")
+        .expect("the reader rebuilt the watermark from its own log");
+    assert_eq!(
+        held.held_lsn, 1,
+        "the watermark after the restart is the one it had, not zero"
+    );
+
+    let row = adapter
+        .reader_row(table_id_for_name("users"), &[RowValue::Int(1)])
+        .expect("the reader's state is readable")
+        .expect("the reader still holds the peer's row");
+    assert_eq!(
+        row.values[1],
+        RowValue::Text("theirs".to_string()),
+        "the peer's row survived the restart"
+    );
+}
+
+// ── L2-T20: a snapshot installs into a live reader ───────────────────────
+
+/// A snapshot installs into a live reader, and the reader's watermark is
+/// the snapshot's cut.
+///
+/// The install is the reader's way of taking a writer's state whole. What
+/// it must not do is advertise the writer's **current** position: the
+/// snapshot is a cut, the entries above the cut are the gap, and a reader
+/// that claimed the writer's position would claim entries it never
+/// received.
+///
+/// See RFC-0978 §The requirements, R13.
+#[test]
+fn l2_t20_a_snapshot_installs_and_the_watermark_is_the_cut() {
+    use octo_sync::types::{RowValue, SnapshotSet, SnapshotSetSegment};
+    use stoolap::sync_adapter::table_id_for_name;
+
+    // The writer: a table with a row, and a snapshot of it.
+    // The temp dir is kept alive: the engine's files live in it, and a
+    // dropped temp dir takes the database with it.
+    let (writer, writer_dir, _) = make_persistent_engine("writer");
+    let writer = Arc::new(writer);
+    {
+        let executor = Executor::new(Arc::clone(&writer));
+        executor
+            .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+            .expect("CREATE");
+        executor
+            .execute("INSERT INTO users VALUES (1, 'theirs')")
+            .expect("INSERT");
+    }
+    let (writer_adapter, _, _) = make_adapter_shared(Arc::clone(&writer));
+    let table_id = table_id_for_name("users");
+    writer_adapter
+        .regenerate_snapshot(table_id)
+        .expect("the writer snapshots its table");
+    let segment = writer_adapter
+        .read_snapshot_segment(table_id, 0)
+        .expect("the writer serves its segment")
+        .expect("the segment is there");
+
+    // The reader installs it.
+    let (reader, reader_dir, _) = make_persistent_engine("reader");
+    let reader = Arc::new(reader);
+    let (reader_adapter, _, _) = make_adapter_shared(Arc::clone(&reader));
+    let outcome = reader_adapter
+        .install_snapshot(&SnapshotSet {
+            segments: vec![SnapshotSetSegment {
+                table_id,
+                segment_index: 0,
+                payload: segment.payload.clone(),
+            }],
+            cut: segment.lsn_watermark,
+            writer_epoch: 7,
+        })
+        .expect("the snapshot installs");
+
+    assert_eq!(
+        outcome.cut, segment.lsn_watermark,
+        "the cut the reader advertises is the snapshot's cut"
+    );
+    assert_eq!(outcome.rows, 1, "the snapshot's row was installed");
+
+    let held = reader_adapter
+        .held_writer_state(7)
+        .expect("the reader's state is readable")
+        .expect("the reader holds the writer");
+    assert_eq!(
+        held.held_lsn, segment.lsn_watermark,
+        "the watermark is the snapshot's cut, never the writer's current position"
+    );
+
+    let row = reader_adapter
+        .reader_row(table_id_for_name("users"), &[RowValue::Int(1)])
+        .expect("the reader's state is readable")
+        .expect("the reader holds the snapshot's row");
+    assert_eq!(
+        row.values[1],
+        RowValue::Text("theirs".to_string()),
+        "the snapshot's row is the reader's row, under its own key"
+    );
+
+    // The temp dirs are still there: the test ends with the files alive.
+    assert!(writer_dir.path().exists());
+    assert!(reader_dir.path().exists());
+}
