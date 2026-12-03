@@ -68,6 +68,21 @@ const DEFAULT_BLOCK_SIZE: usize = 64 * 1024; // 64KB
 /// See RFC-0978 §The requirements, R15 and R21.
 const MAX_SNAPSHOT_ROW_BYTES: usize = 64 * 1024 * 1024;
 
+/// The most bytes a snapshot's **schema** may declare.
+///
+/// The schema's length is the sender's, and a snapshot can come from a
+/// peer.
+///
+/// See RFC-0978 §The requirements, R15 and R21.
+const MAX_SNAPSHOT_SCHEMA_BYTES: usize = 16 * 1024 * 1024;
+
+/// The most bytes a snapshot's **index** may declare.
+///
+/// The index's size is the sender's, and a snapshot can come from a peer.
+///
+/// See RFC-0978 §The requirements, R15 and R21.
+const MAX_SNAPSHOT_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Minimum row data size to attempt compression (bytes)
 const ROW_COMPRESSION_THRESHOLD: usize = 64;
 
@@ -1162,6 +1177,18 @@ impl SnapshotReader {
             .map_err(|e| Error::internal(format!("failed to read schema length: {}", e)))?;
         let schema_len = u32::from_le_bytes(len_buf) as usize;
 
+        // The schema's length is the **sender's**, and a snapshot can come
+        // from a peer. A reader that allocates what the sender says would
+        // let a peer write four gigabytes into one length.
+        //
+        // See RFC-0978 §The requirements, R15 and R21.
+        if schema_len > MAX_SNAPSHOT_SCHEMA_BYTES {
+            return Err(Error::internal(format!(
+                "snapshot schema declares {schema_len} bytes, over the \
+                 {MAX_SNAPSHOT_SCHEMA_BYTES} byte cap"
+            )));
+        }
+
         let mut schema_data = vec![0u8; schema_len];
         file.read_exact(&mut schema_data)
             .map_err(|e| Error::internal(format!("failed to read schema data: {}", e)))?;
@@ -1171,6 +1198,16 @@ impl SnapshotReader {
         file.seek(SeekFrom::Start(footer.index_offset))
             .map_err(|e| Error::internal(format!("failed to seek to index: {}", e)))?;
 
+        // The index's size is the **sender's** too, and it is bounded
+        // before the allocation for the same reason.
+        //
+        // See RFC-0978 §The requirements, R15 and R21.
+        if footer.index_size > MAX_SNAPSHOT_INDEX_BYTES {
+            return Err(Error::internal(format!(
+                "snapshot index declares {} bytes, over the {MAX_SNAPSHOT_INDEX_BYTES} byte cap",
+                footer.index_size
+            )));
+        }
         let num_entries = footer.index_size as usize / INDEX_ENTRY_SIZE;
         let mut index_data = vec![0u8; footer.index_size as usize];
         file.read_exact(&mut index_data)
@@ -1330,19 +1367,25 @@ impl SnapshotReader {
     }
 
     /// Get all rows (for full table scan)
-    pub fn get_all_rows(&mut self) -> BTreeMap<i64, RowVersion> {
+    ///
+    /// A row that cannot be read is **not** skipped: a snapshot that
+    /// cannot be read whole is a snapshot the reader does not hold, and a
+    /// partial answer that says nothing about the missing row is the worst
+    /// kind of answer.
+    ///
+    /// See RFC-0978 §The requirements, R9 and R13.
+    pub fn get_all_rows(&mut self) -> Result<BTreeMap<i64, RowVersion>> {
         let mut results = BTreeMap::new();
 
         // Collect entries first
         let entries: Vec<(i64, u64)> = self.index.iter().map(|(&k, &v)| (k, v)).collect();
 
         for (row_id, offset) in entries {
-            if let Ok(version) = self.read_row_at_offset(offset) {
-                results.insert(row_id, version);
-            }
+            let version = self.read_row_at_offset(offset)?;
+            results.insert(row_id, version);
         }
 
-        results
+        Ok(results)
     }
 
     /// Read a row at a specific file offset
@@ -2100,6 +2143,113 @@ mod tests {
         assert!(
             !err.to_string().is_empty(),
             "the refusal must say something"
+        );
+    }
+
+    /// The **crc** of a snapshot file, over everything but the crc itself.
+    fn file_crc(bytes: &[u8]) -> u32 {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&bytes[..bytes.len() - 4]);
+        hasher.finalize()
+    }
+
+    /// Patch a snapshot file and put its **crc** back, so that the reader
+    /// reaches the length it is meant to check.
+    fn patch_and_reseal(path: &std::path::Path, at: u64, bytes: &[u8]) {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("the snapshot can be opened for writing");
+        file.seek(SeekFrom::Start(at)).unwrap();
+        file.write_all(bytes).unwrap();
+        file.flush().unwrap();
+
+        let mut all = Vec::new();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_to_end(&mut all).unwrap();
+        let crc = file_crc(&all);
+        file.seek(SeekFrom::Start(all.len() as u64 - 4)).unwrap();
+        file.write_all(&crc.to_le_bytes()).unwrap();
+        file.flush().unwrap();
+    }
+
+    #[test]
+    fn the_schemas_length_is_bounded() {
+        // The schema's length is the **sender's**, and a snapshot can come
+        // from a peer. A reader that allocates what the sender says would
+        // let a peer write four gigabytes into one length.
+        //
+        // See RFC-0978 §The requirements, R15 and R21.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("hostile_schema.bin");
+
+        {
+            let mut writer = SnapshotWriter::new(&path).unwrap();
+            writer.write_schema(&create_test_schema()).unwrap();
+            writer.finalize().unwrap();
+        }
+
+        let schema_offset = {
+            let reader = SnapshotReader::open(&path).unwrap();
+            reader.header.effective_header_size() as u64
+        };
+
+        // The sender rewrites the length: four gigabytes.
+        patch_and_reseal(&path, schema_offset, &0xFFFF_FFF0u32.to_le_bytes());
+
+        let err = match SnapshotReader::open(&path) {
+            Ok(_) => panic!("the length is over the cap and must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("cap"),
+            "the refusal must say why: {err}"
+        );
+    }
+
+    #[test]
+    fn the_indexs_size_is_bounded() {
+        // The index's size is the sender's too, and it is bounded before
+        // the allocation for the same reason.
+        //
+        // See RFC-0978 §The requirements, R15 and R21.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("hostile_index.bin");
+
+        {
+            let mut writer = SnapshotWriter::new(&path).unwrap();
+            writer.write_schema(&create_test_schema()).unwrap();
+            let version = RowVersion::new(
+                1,
+                Row::from_values(vec![
+                    Value::Integer(1),
+                    Value::text("row"),
+                    Value::Float(1.0),
+                ]),
+            );
+            writer.append_row(1, &version).unwrap();
+            writer.finalize().unwrap();
+        }
+
+        let footer_offset = {
+            let reader = SnapshotReader::open(&path).unwrap();
+            let size = reader.file.metadata().unwrap().len();
+            // The footer's size, the crc that follows it, and the footer's
+            // own start.
+            size - 64 - 4
+        };
+
+        // The sender rewrites the index's size: four gigabytes.
+        patch_and_reseal(&path, footer_offset + 8, &0xFFFF_FFF0u64.to_le_bytes());
+
+        let err = match SnapshotReader::open(&path) {
+            Ok(_) => panic!("the size is over the cap and must be refused"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("cap"),
+            "the refusal must say why: {err}"
         );
     }
 }

@@ -438,22 +438,45 @@ impl AppliedKeys {
             return false;
         }
         self.base.insert(epoch, lsn);
-        if held {
+        // The **cumulative** naming of the holes is bounded too, not only
+        // the width of one gap. A peer that sends one key below the run's
+        // opening after another would otherwise make the reader name a
+        // fresh set of keys every time, and the reader's memory would grow
+        // with the number of entries the peer sent.
+        //
+        // So the named holes of an epoch are bounded in total: what does
+        // not fit is recorded as a **range**, which is a hole too, and which
+        // costs one range rather than one key.
+        //
+        // See RFC-0978 §The requirements, R10 and R21.
+        let (span_start, span_end) = if held {
             // The reader holds the key: the run opens there, and the keys
             // between it and the old opening are the hole.
             self.contiguous.insert(epoch, lsn);
-            let missing = self.missing.entry(epoch).or_default();
-            for key in (lsn + 1)..base {
-                missing.insert(key);
-            }
+            (lsn + 1, base - 1)
         } else {
             // The reader does **not** hold the key: it was refused, and it
             // is one of the entries to ask for again. The watermark sits
             // below it.
             self.contiguous.insert(epoch, lsn - 1);
-            let missing = self.missing.entry(epoch).or_default();
-            for key in lsn..base {
-                missing.insert(key);
+            (lsn, base - 1)
+        };
+        if span_end >= span_start {
+            let named = self.missing.entry(epoch).or_default().len() as u64;
+            let room = MAX_NAMED_HOLES.saturating_sub(named);
+            let span = span_end - span_start + 1;
+            if span <= room {
+                let missing = self.missing.entry(epoch).or_default();
+                for key in span_start..=span_end {
+                    missing.insert(key);
+                }
+            } else {
+                let named_end = span_start + room - 1;
+                let missing = self.missing.entry(epoch).or_default();
+                for key in span_start..=named_end {
+                    missing.insert(key);
+                }
+                self.record_hole(epoch, named_end + 1, span_end);
             }
         }
         true
@@ -809,6 +832,37 @@ mod tests {
         // does not move over the rest of the hole.
         assert_eq!(keys.observe(1, 2), KeyOutcome::Applied);
         assert_eq!(keys.watermark(1), 2);
+        assert!(!keys.is_contiguous(1));
+    }
+
+    #[test]
+    fn the_named_holes_of_an_epoch_are_bounded_in_total() {
+        // The **cumulative** naming of the holes is bounded, not only the
+        // width of one gap: a peer that sends one key below the run's
+        // opening after another must not make the reader name a fresh set of
+        // keys every time.
+        let mut keys = AppliedKeys::default();
+        keys.observe(1, 100_000);
+
+        let mut lsn = 100_000u64;
+        for _ in 0..8 {
+            lsn -= MAX_NAMED_HOLES;
+            keys.observe_below_base(1, lsn, false);
+        }
+
+        assert!(
+            keys.missing(1).len() <= MAX_NAMED_HOLES as usize,
+            "the named holes are bounded"
+        );
+        assert!(
+            keys.holes
+                .get(&1)
+                .map(|ranges| ranges.len() <= MAX_NAMED_HOLES as usize)
+                .unwrap_or(true),
+            "the ranges are bounded"
+        );
+        // And the watermark is honest: the reader does not hold the writer's
+        // state at a key it skipped.
         assert!(!keys.is_contiguous(1));
     }
 }
