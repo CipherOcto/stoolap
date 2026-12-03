@@ -1070,6 +1070,28 @@ impl MVCCEngine {
                 });
             }
 
+            // The reader tracks a bounded number of **writers**, and the
+            // writer's epoch arrives from a peer. An entry for a writer the
+            // reader does not track, when the reader already tracks as many
+            // as it will, is refused and reported: a peer must not be able
+            // to make the reader hold a row of state for every epoch it
+            // names.
+            //
+            // See RFC-0978 §The requirements, R9 and R24.
+            {
+                let keys = self.applied_keys.lock().unwrap();
+                if keys.tracks_too_many_writers(entry.writer_epoch) {
+                    return Err(Error::WalEntryTooManyWriters {
+                        tracked: crate::storage::mvcc::applied_keys::MAX_TRACKED_EPOCHS,
+                        detail: format!(
+                            "the entry names writer epoch {}, which this reader does not \
+                             track",
+                            entry.writer_epoch
+                        ),
+                    });
+                }
+            }
+
             // A name from a peer becomes a key in the schema map, and the
             // schema map's keys become components of filesystem paths. A name
             // that is not an identifier is refused here, before it is used
@@ -9826,6 +9848,42 @@ mod tests {
         assert!(
             store.is_deleted(held),
             "the delete the writer made must reach the reader"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A peer cannot make the reader track a writer for every epoch it
+    /// names.
+    ///
+    /// The writer epoch arrives from the peer, and the reader's bookkeeping
+    /// is per epoch, so a peer that names a new epoch on every entry would
+    /// make the reader's memory grow with the number of entries it sent.
+    ///
+    /// See RFC-0978 §The requirements, R9 and R24.
+    #[test]
+    fn a_peer_cannot_make_the_reader_track_a_writer_for_every_epoch() {
+        let engine = engine_with_users();
+        let cap = crate::storage::mvcc::applied_keys::MAX_TRACKED_EPOCHS;
+
+        // The reader fills its writers.
+        for epoch in 1..=cap as u64 {
+            let mut entry = keyed_insert(epoch, 1, epoch as i64, "row");
+            entry.writer_epoch = epoch;
+            engine
+                .apply_wal_entry_bytes(&entry.encode())
+                .expect("the writes must be applied");
+        }
+
+        // And the next epoch is refused, and the refusal says why.
+        let mut entry = keyed_insert(cap as u64 + 1, 1, (cap + 1) as i64, "row");
+        entry.writer_epoch = cap as u64 + 1;
+        let err = engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect_err("the reader tracks a bounded number of writers");
+        assert!(
+            err.to_string().contains("writers"),
+            "the refusal must say why: {err}"
         );
 
         engine.close_engine().unwrap();

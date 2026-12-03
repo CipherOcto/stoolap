@@ -58,6 +58,16 @@ const MAX_NAMED_HOLES: u64 = 4096;
 /// See RFC-0978 §The requirements, R20.
 pub const APPLIED_ENTRY_DIGEST_WINDOW: usize = 64;
 
+/// The most **writers** a reader tracks at once.
+///
+/// The writer epoch arrives from a peer, so a peer that names a new epoch
+/// on every entry would make the reader hold a row of state for every
+/// epoch it never saw. The reader tracks a bounded number of writers, and
+/// an entry for another one is refused and reported.
+///
+/// See RFC-0978 §The requirements, R9 and R24.
+pub const MAX_TRACKED_EPOCHS: usize = 1024;
+
 /// What the arrival of a writer key means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyOutcome {
@@ -190,11 +200,21 @@ impl AppliedKeys {
         //
         // See RFC-0978 §The requirements, R10 and R21.
         let next = contiguous + 1;
-        if lsn - next <= MAX_NAMED_HOLES {
+        let named = self.missing.entry(epoch).or_default().len() as u64;
+        let room = MAX_NAMED_HOLES.saturating_sub(named);
+        let span = lsn - next;
+        if span <= room {
             let missing = self.missing.entry(epoch).or_default();
             for key in next..lsn {
                 missing.insert(key);
             }
+        } else if room > 0 {
+            let named_end = next + room - 1;
+            let missing = self.missing.entry(epoch).or_default();
+            for key in next..=named_end {
+                missing.insert(key);
+            }
+            self.record_hole(epoch, named_end + 1, lsn - 1);
         } else {
             self.record_hole(epoch, next, lsn - 1);
         }
@@ -356,6 +376,18 @@ impl AppliedKeys {
             .get(&epoch)
             .map(|m| m.iter().copied().collect())
             .unwrap_or_default()
+    }
+
+    /// Whether the reader already tracks as many **writers** as it will.
+    ///
+    /// The writer epoch arrives from a peer, so a peer that names a new
+    /// epoch on every entry would make the reader hold a row of state for
+    /// every epoch it never saw. The reader tracks a bounded number of
+    /// writers, and an entry for another one is refused.
+    ///
+    /// See RFC-0978 §The requirements, R9 and R24.
+    pub fn tracks_too_many_writers(&self, epoch: u64) -> bool {
+        !self.base.contains_key(&epoch) && self.base.len() >= MAX_TRACKED_EPOCHS
     }
 
     /// Whether the reader holds the writer's state at its watermark.
@@ -932,5 +964,24 @@ mod tests {
         assert_eq!(keys.watermark(1), 100);
         assert!(keys.is_contiguous(1));
         assert!(keys.missing(1).is_empty());
+    }
+
+    #[test]
+    fn the_reader_tracks_a_bounded_number_of_writers() {
+        // The writer epoch arrives from a peer, so a peer that names a new
+        // epoch on every entry would make the reader hold a row of state for
+        // every epoch it never saw.
+        let mut keys = AppliedKeys::default();
+        for epoch in 1..=MAX_TRACKED_EPOCHS as u64 {
+            assert!(
+                !keys.tracks_too_many_writers(epoch),
+                "the reader tracks {MAX_TRACKED_EPOCHS} writers"
+            );
+            keys.observe(epoch, 1);
+        }
+        // And the next one is refused.
+        assert!(keys.tracks_too_many_writers(MAX_TRACKED_EPOCHS as u64 + 1));
+        // A writer the reader already tracks is not refused.
+        assert!(!keys.tracks_too_many_writers(1));
     }
 }
