@@ -1126,6 +1126,7 @@ impl MVCCEngine {
                     // component, and it is a different name from the one in
                     // the entry header.
                     if let Some(reason) = crate::core::identifier_rejection(&schema.table_name) {
+                        self.record_missing_position(&entry);
                         return Err(Error::WalEntryInvalidIdentifier {
                             name: schema.table_name.clone(),
                             reason: reason.to_string(),
@@ -1153,6 +1154,7 @@ impl MVCCEngine {
                         // The reader has a table of that name and a different
                         // shape. That is a drift, and a drift is reported.
                         if mode == ApplyMode::Replicated {
+                            self.record_missing_position(&entry);
                             return Err(Error::WalEntrySchemaDrift {
                                 table: table_name,
                                 detail: "the reader already has a table of that name with a \
@@ -1207,6 +1209,7 @@ impl MVCCEngine {
                         //
                         // See RFC-0978 §The requirements, R12.
                         if store.schema().kind == TableKind::AppendOnly {
+                            self.record_missing_position(&entry);
                             return Err(Error::WalEntryDestructiveRefused {
                                 table: table_name,
                                 operation: "DropTable".to_string(),
@@ -1216,6 +1219,7 @@ impl MVCCEngine {
                             });
                         }
                         if store.holds_reader_written_rows() {
+                            self.record_missing_position(&entry);
                             return Err(Error::WalEntryDestructiveRefused {
                                 table: table_name,
                                 operation: "DropTable".to_string(),
@@ -1256,6 +1260,7 @@ impl MVCCEngine {
                     // See RFC-0978 §The requirements, R21.
                     if let Some(reason) = crate::core::identifier_rejection(&index_meta.name) {
                         if mode == ApplyMode::Replicated {
+                            self.record_missing_position(&entry);
                             return Err(Error::WalEntrySchemaDrift {
                                 table: entry.table_name.clone(),
                                 detail: format!(
@@ -1354,6 +1359,7 @@ impl MVCCEngine {
                     Ok(decoded) => decoded,
                     Err(e) => {
                         if mode == ApplyMode::Replicated {
+                            self.record_missing_position(&entry);
                             return Err(Error::WalEntryDecode {
                                 table: table_name,
                                 detail: e.to_string(),
@@ -1384,6 +1390,7 @@ impl MVCCEngine {
                     Ok(store) => store,
                     Err(e) => {
                         if mode == ApplyMode::Replicated {
+                            self.record_missing_position(&entry);
                             return Err(Error::WalEntrySchemaDrift {
                                 table: table_name,
                                 detail: e.to_string(),
@@ -1440,6 +1447,7 @@ impl MVCCEngine {
                     }
                     None => {
                         if mode == ApplyMode::Replicated {
+                            self.record_missing_position(&entry);
                             return Err(Error::WalEntryDecode {
                                 table: table_name,
                                 detail: "the entry carries no column names, and a replicated \
@@ -1477,6 +1485,7 @@ impl MVCCEngine {
                         if (mode == ApplyMode::Replicated || remote)
                             && store.holds_reader_own_row(row_id)
                         {
+                            self.record_missing_position(&entry);
                             return Err(Error::WalEntryKeyConflict {
                                 table: table_name,
                                 detail: format!(
@@ -1664,6 +1673,7 @@ impl MVCCEngine {
                             installed_key,
                             installed_epoch,
                         } => {
+                            self.record_missing_position(&entry);
                             return Err(Error::WalEntryKeyConflict {
                                 table: table_name,
                                 detail: format!(
@@ -1678,6 +1688,7 @@ impl MVCCEngine {
                             });
                         }
                         InstallOutcome::NoOrderingKey => {
+                            self.record_missing_position(&entry);
                             return Err(Error::WalEntryDecode {
                                 table: table_name.clone(),
                                 detail: "the entry carries no ordering key, and a replicated \
@@ -10162,6 +10173,57 @@ mod tests {
             !keys.is_contiguous(7),
             "the reader does not hold the writer's state at 10"
         );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A refused write is not a lost write.
+    ///
+    /// The reader refuses the peer's write, and the position is named, so
+    /// the peer asks for it again: the reader does not claim to hold the
+    /// writer's state above a position it did not apply, and the position
+    /// stays re-requestable.
+    ///
+    /// See RFC-0978 §The requirements, R9, R10 and R17.
+    #[test]
+    fn a_refused_write_is_named_and_stays_re_requestable() {
+        let engine = engine_with_users();
+        let store = engine.get_version_store("users").unwrap();
+
+        // The reader's own row, at number 1.
+        store.add_version(
+            1,
+            RowVersion::new(
+                1,
+                Row::from_values(vec![Value::integer(1), Value::text("mine")]),
+            ),
+        );
+
+        // The peer's write names that key: it is refused, because a peer's
+        // write may not replace a row the reader wrote.
+        let entry = keyed_insert_entry(7, 5, 1);
+        let err = engine
+            .apply_wal_entry_bytes(&entry.encode())
+            .expect_err("a peer's write may not replace the reader's own row");
+        assert!(
+            err.to_string().contains("may not replace"),
+            "the refusal must say why: {err}"
+        );
+
+        // The position is named, so the peer asks for it again.
+        let keys = engine.applied_keys.lock().unwrap();
+        assert!(
+            keys.missing(7).contains(&5),
+            "the refused write is one of the entries to ask for again"
+        );
+        assert!(
+            !keys.is_contiguous(7),
+            "the reader does not hold the writer's state above a write it \
+             did not apply"
+        );
+
+        // And the reader's own row is untouched.
+        assert_eq!(store.row_origin(1), Some(RowOrigin::Local));
 
         engine.close_engine().unwrap();
     }
