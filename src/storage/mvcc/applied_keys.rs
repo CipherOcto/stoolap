@@ -429,14 +429,17 @@ impl AppliedKeys {
             return false;
         }
         // The gap between the key and the run's opening is bounded by the
-        // peer: the peer chose both ends of it. So the naming of the hole
-        // is bounded, and a gap too wide to name is **not named at all** -
-        // the run does not move, and the key is refused like any other key
-        // at or below the watermark. A peer must not be able to make the
-        // reader name a million holes by choosing two numbers.
-        if base - lsn > MAX_NAMED_HOLES {
-            return false;
-        }
+        // peer: the peer chose both ends of it. A peer must not be able to
+        // make the reader name a million holes by choosing two numbers.
+        //
+        // A gap too wide to name is **not named key by key**: it is recorded
+        // as a **range**, which is a hole too, and which costs one range
+        // rather than one key per skipped position. The run still opens
+        // lower and the watermark still drops: the reader does not hold the
+        // writer's state above a hole it has just discovered, and saying so
+        // is the honest answer.
+        //
+        // See RFC-0978 §The requirements, R10 and R21.
         self.base.insert(epoch, lsn);
         // The **cumulative** naming of the holes is bounded too, not only
         // the width of one gap. A peer that sends one key below the run's
@@ -864,5 +867,30 @@ mod tests {
         // And the watermark is honest: the reader does not hold the writer's
         // state at a key it skipped.
         assert!(!keys.is_contiguous(1));
+    }
+
+    #[test]
+    fn a_key_far_below_the_base_still_opens_the_run_lower() {
+        // A key far below the run's opening is a hole too wide to name key
+        // by key — and it is still a hole. The run opens lower, the
+        // watermark drops, and the reader does not claim a completeness it
+        // does not have.
+        //
+        // See RFC-0978 §The requirements, R10 and R21.
+        let mut keys = AppliedKeys::default();
+        keys.observe(1, 100_000);
+        assert!(keys.is_contiguous(1));
+
+        assert_eq!(keys.observe(1, 1), KeyOutcome::Gap);
+        assert_eq!(keys.base(1), Some(1), "the run opens lower");
+        assert_eq!(keys.watermark(1), 1, "the watermark sits at the key held");
+        assert!(
+            keys.missing(1).len() <= MAX_NAMED_HOLES as usize,
+            "the hole is not named key by key"
+        );
+        assert!(
+            !keys.is_contiguous(1),
+            "the reader does not hold the state above a hole it has found"
+        );
     }
 }
