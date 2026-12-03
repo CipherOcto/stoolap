@@ -117,6 +117,19 @@ pub struct AppliedKeys {
     /// everything up to the cut, so an entry below it is a duplicate of
     /// something the reader already holds, and never a hole.
     cuts: BTreeMap<u64, u64>,
+    /// The epochs the reader tracks, and when each was last used.
+    ///
+    /// The writer epoch arrives from a peer, so the reader cannot keep a
+    /// row of state for every epoch a peer names. The reader tracks a
+    /// bounded number of writers, and the **least recently used** one is
+    /// evicted when the bound is reached: a writer that rotates its epoch
+    /// is not locked out, and the peer that owned the evicted epoch asks
+    /// for its entries again.
+    ///
+    /// See RFC-0978 §The requirements, R9 and R24.
+    last_seen: BTreeMap<u64, u64>,
+    /// The counter that says when each epoch was last used.
+    clock: u64,
     /// The digest of the entry applied at each writer key, per writer epoch.
     ///
     /// One writer has one entry at each position in its order. Two entries at
@@ -137,6 +150,10 @@ impl AppliedKeys {
     /// The outcome says what the arrival means for the reader's claim: it
     /// continues the run, it is a replay, or it left a hole.
     pub fn observe(&mut self, epoch: u64, lsn: u64) -> KeyOutcome {
+        // The writer is tracked before anything is recorded for it, so the
+        // reader's per-writer state stays bounded however many epochs a
+        // peer names.
+        self.track_writer(epoch);
         // The first key this reader applies for this writer opens the run.
         // Everything after it is measured against that base.
         if let Entry::Vacant(base) = self.base.entry(epoch) {
@@ -336,6 +353,7 @@ impl AppliedKeys {
     ///
     /// See RFC-0978 §The requirements, R13.
     pub fn install_cut(&mut self, epoch: u64, cut: u64) {
+        self.track_writer(epoch);
         self.base.insert(epoch, cut);
         self.contiguous.insert(epoch, cut);
         self.highest.insert(epoch, cut);
@@ -378,16 +396,59 @@ impl AppliedKeys {
             .unwrap_or_default()
     }
 
-    /// Whether the reader already tracks as many **writers** as it will.
+    /// Track a **writer epoch**, and evict the least recently used writer
+    /// when the reader tracks as many as it will.
     ///
     /// The writer epoch arrives from a peer, so a peer that names a new
     /// epoch on every entry would make the reader hold a row of state for
     /// every epoch it never saw. The reader tracks a bounded number of
-    /// writers, and an entry for another one is refused.
+    /// writers.
+    ///
+    /// The bound **evicts** rather than refuses: a writer that rotates its
+    /// epoch — which it does when it restarts — is not locked out by a
+    /// reader that has seen a thousand epochs before it. The evicted
+    /// writer's bookkeeping is forgotten, so its peer asks for its entries
+    /// again and the reader applies them once more, which is what an
+    /// idempotent apply is for.
     ///
     /// See RFC-0978 §The requirements, R9 and R24.
-    pub fn tracks_too_many_writers(&self, epoch: u64) -> bool {
-        !self.base.contains_key(&epoch) && self.base.len() >= MAX_TRACKED_EPOCHS
+    pub fn track_writer(&mut self, epoch: u64) {
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        self.last_seen.insert(epoch, now);
+        while self.last_seen.len() > MAX_TRACKED_EPOCHS {
+            // The least recently used writer goes, and it is never the one
+            // this call is about.
+            let oldest = self
+                .last_seen
+                .iter()
+                .filter(|(other, _)| **other != epoch)
+                .min_by_key(|(_, seen)| **seen)
+                .map(|(other, _)| *other);
+            let Some(oldest) = oldest else {
+                break;
+            };
+            self.forget_writer(oldest);
+        }
+    }
+
+    /// Forget everything the reader knew about one writer.
+    fn forget_writer(&mut self, epoch: u64) {
+        self.base.remove(&epoch);
+        self.contiguous.remove(&epoch);
+        self.highest.remove(&epoch);
+        self.missing.remove(&epoch);
+        self.holes.remove(&epoch);
+        self.cuts.remove(&epoch);
+        self.entries.remove(&epoch);
+        self.last_seen.remove(&epoch);
+    }
+
+    /// How many writers the reader tracks.
+    ///
+    /// See RFC-0978 §The requirements, R9 and R24.
+    pub fn tracked_writers(&self) -> usize {
+        self.last_seen.len()
     }
 
     /// Whether the reader holds the writer's state at its watermark.
@@ -970,18 +1031,30 @@ mod tests {
     fn the_reader_tracks_a_bounded_number_of_writers() {
         // The writer epoch arrives from a peer, so a peer that names a new
         // epoch on every entry would make the reader hold a row of state for
-        // every epoch it never saw.
+        // every epoch it never saw. The reader tracks a bounded number of
+        // writers, and the least recently used one is forgotten.
         let mut keys = AppliedKeys::default();
         for epoch in 1..=MAX_TRACKED_EPOCHS as u64 {
-            assert!(
-                !keys.tracks_too_many_writers(epoch),
-                "the reader tracks {MAX_TRACKED_EPOCHS} writers"
-            );
             keys.observe(epoch, 1);
         }
-        // And the next one is refused.
-        assert!(keys.tracks_too_many_writers(MAX_TRACKED_EPOCHS as u64 + 1));
-        // A writer the reader already tracks is not refused.
-        assert!(!keys.tracks_too_many_writers(1));
+        assert_eq!(keys.tracked_writers(), MAX_TRACKED_EPOCHS);
+
+        // One more writer: the least recently used one is forgotten, and the
+        // reader still tracks the same number.
+        keys.observe(MAX_TRACKED_EPOCHS as u64 + 1, 1);
+        assert_eq!(keys.tracked_writers(), MAX_TRACKED_EPOCHS);
+        assert!(
+            !keys.base.contains_key(&1),
+            "the least recently used writer is forgotten"
+        );
+        assert!(
+            keys.base.contains_key(&(MAX_TRACKED_EPOCHS as u64 + 1)),
+            "and the new writer is tracked"
+        );
+
+        // A writer the reader already tracks is never forgotten by its own
+        // use: it is the most recently used one.
+        keys.observe(MAX_TRACKED_EPOCHS as u64 + 1, 2);
+        assert!(keys.base.contains_key(&(MAX_TRACKED_EPOCHS as u64 + 1)));
     }
 }

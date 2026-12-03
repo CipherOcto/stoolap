@@ -1070,28 +1070,6 @@ impl MVCCEngine {
                 });
             }
 
-            // The reader tracks a bounded number of **writers**, and the
-            // writer's epoch arrives from a peer. An entry for a writer the
-            // reader does not track, when the reader already tracks as many
-            // as it will, is refused and reported: a peer must not be able
-            // to make the reader hold a row of state for every epoch it
-            // names.
-            //
-            // See RFC-0978 §The requirements, R9 and R24.
-            {
-                let keys = self.applied_keys.lock().unwrap();
-                if keys.tracks_too_many_writers(entry.writer_epoch) {
-                    return Err(Error::WalEntryTooManyWriters {
-                        tracked: crate::storage::mvcc::applied_keys::MAX_TRACKED_EPOCHS,
-                        detail: format!(
-                            "the entry names writer epoch {}, which this reader does not \
-                             track",
-                            entry.writer_epoch
-                        ),
-                    });
-                }
-            }
-
             // A name from a peer becomes a key in the schema map, and the
             // schema map's keys become components of filesystem paths. A name
             // that is not an identifier is refused here, before it is used
@@ -2395,6 +2373,14 @@ impl MVCCEngine {
         }
         let claimed = {
             let mut keys = self.applied_keys.lock().unwrap();
+            // The writer is tracked **before** the claim, because the claim
+            // is what creates the reader's state for that writer. The
+            // writer's epoch arrives from a peer, so the reader tracks a
+            // bounded number of writers and forgets the least recently used
+            // one when it has to.
+            //
+            // See RFC-0978 §The requirements, R9 and R24.
+            keys.track_writer(entry.writer_epoch);
             keys.claim_entry(entry.writer_epoch, entry.writer_lsn, *digest)
         };
         if !claimed {
@@ -9875,15 +9861,27 @@ mod tests {
                 .expect("the writes must be applied");
         }
 
-        // And the next epoch is refused, and the refusal says why.
+        // And the next epoch is applied: the reader forgets the least
+        // recently used writer rather than locking the new one out.
         let mut entry = keyed_insert(cap as u64 + 1, 1, (cap + 1) as i64, "row");
         entry.writer_epoch = cap as u64 + 1;
-        let err = engine
+        engine
             .apply_wal_entry_bytes(&entry.encode())
-            .expect_err("the reader tracks a bounded number of writers");
+            .expect("the write must be applied");
+
+        let keys = engine.applied_keys.lock().unwrap();
+        assert_eq!(
+            keys.tracked_writers(),
+            cap,
+            "the reader tracks a bounded number of writers"
+        );
         assert!(
-            err.to_string().contains("writers"),
-            "the refusal must say why: {err}"
+            keys.base(1).is_none(),
+            "the least recently used writer is forgotten"
+        );
+        assert!(
+            keys.base(cap as u64 + 1).is_some(),
+            "and the new writer is tracked"
         );
 
         engine.close_engine().unwrap();
