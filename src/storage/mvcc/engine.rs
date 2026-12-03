@@ -1773,6 +1773,7 @@ impl MVCCEngine {
                             //
                             // See RFC-0978 §The requirements, R12.
                             if store.schema().kind == TableKind::AppendOnly {
+                                self.record_missing_position(&entry);
                                 return Err(Error::WalEntryDestructiveRefused {
                                     table: table_name,
                                     operation: "Delete".to_string(),
@@ -1853,6 +1854,7 @@ impl MVCCEngine {
                                         }
                                     }
                                     None => {
+                                        self.record_missing_position(&entry);
                                         return Err(Error::WalEntryDecode {
                                             table: table_name,
                                             detail: "the delete carries no column names, and \
@@ -1863,6 +1865,7 @@ impl MVCCEngine {
                                     }
                                 },
                                 Err(_) => {
+                                    self.record_missing_position(&entry);
                                     return Err(Error::WalEntryDecode {
                                         table: table_name,
                                         detail: "the delete's payload cannot be read, and a \
@@ -1891,6 +1894,7 @@ impl MVCCEngine {
                             //
                             // See RFC-0978 §The requirements, R12 and R22.
                             if store.holds_reader_own_row(target_row_id) {
+                                self.record_missing_position(&entry);
                                 return Err(Error::WalEntryDestructiveRefused {
                                     table: table_name,
                                     operation: "Delete".to_string(),
@@ -2156,6 +2160,23 @@ impl MVCCEngine {
                                             "recovery: a peer's delete names a row this \
                                              reader wrote, and it is left alone"
                                         );
+                                        // The entry was **not** applied, and
+                                        // the reader says so by failing: the
+                                        // writer's key is not recorded as
+                                        // applied, so the reader's watermark
+                                        // does not move over a position the
+                                        // reader did not apply.
+                                        //
+                                        // See RFC-0978 §The requirements,
+                                        // R9, R10 and R22.
+                                        return Err(Error::WalEntryDestructiveRefused {
+                                            table: table_name.clone(),
+                                            operation: "Delete".to_string(),
+                                            detail: format!(
+                                                "recovery: the peer's delete names row {row_id}, \
+                                                 which this reader wrote"
+                                            ),
+                                        });
                                     } else {
                                         store.mark_deleted_with_origin(
                                             row_id,
@@ -2172,12 +2193,26 @@ impl MVCCEngine {
                                     // cannot apply is not applied to some
                                     // other row instead.
                                     //
-                                    // See RFC-0978 §The requirements, R1 and R27.
+                                    // And the entry was **not** applied, so
+                                    // the reader says so by failing: the
+                                    // writer's key is not recorded as
+                                    // applied, and the reader's watermark does
+                                    // not move over a position the reader did
+                                    // not apply.
+                                    //
+                                    // See RFC-0978 §The requirements, R1, R9,
+                                    // R10 and R27.
                                     tracing::warn!(
                                         table = %table_name,
                                         "recovery: a peer's delete names a key this reader \
                                          does not hold, and it is skipped"
                                     );
+                                    return Err(Error::WalEntryDecode {
+                                        table: table_name.clone(),
+                                        detail: "recovery: the peer's delete names a key this \
+                                                 reader does not hold"
+                                            .to_string(),
+                                    });
                                 }
                             }
                         }
@@ -2280,6 +2315,7 @@ impl MVCCEngine {
                             //
                             // See RFC-0978 §The requirements, R12.
                             if store.schema().kind == TableKind::AppendOnly {
+                                self.record_missing_position(&entry);
                                 return Err(Error::WalEntryDestructiveRefused {
                                     table: table_name,
                                     operation: "TruncateTable".to_string(),
@@ -2365,6 +2401,22 @@ impl MVCCEngine {
         }
 
         Ok(())
+    }
+
+    /// Name a writer position the reader **could not apply**, so that the
+    /// peer asks for it again.
+    ///
+    /// A refusal is not a loss: the position is named, the peer asks for it
+    /// again, and the reader answers again. The reader does not claim to
+    /// hold the writer's state above a position it did not apply.
+    ///
+    /// See RFC-0978 §The requirements, R9, R10 and R17.
+    fn record_missing_position(&self, entry: &crate::storage::mvcc::wal_manager::WALEntry) {
+        if entry.writer_lsn == 0 {
+            return;
+        }
+        let mut keys = self.applied_keys.lock().unwrap();
+        keys.record_missing(entry.writer_epoch, entry.writer_lsn);
     }
 
     /// Record the writer key the reader has just applied.
@@ -9812,9 +9864,12 @@ mod tests {
         let mut entry = delete_entry(7, 1, 1, vec![Value::integer(1), Value::text("mine")]);
         entry.flags = WalFlags::REMOTE;
 
+        // The replay reports the refusal: the entry was **not** applied, and
+        // the reader says so, so the writer's key is not recorded as applied
+        // and the reader's watermark does not move over it.
         engine
             .apply_wal_entry_mode(entry, ApplyMode::Recovery)
-            .expect("the replay must be handled");
+            .expect_err("the peer's delete names a row this reader wrote");
 
         // The reader's own row is still the reader's own row, and it is not
         // deleted.

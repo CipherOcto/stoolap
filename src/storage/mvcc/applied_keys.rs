@@ -424,6 +424,34 @@ impl AppliedKeys {
         self.last_seen.insert(epoch, now);
     }
 
+    /// Name a position the reader **could not apply** as one of the entries
+    /// to ask for again.
+    ///
+    /// A refused entry is not lost because the reader refuses it: the
+    /// position is named, so the peer asks for it again and the reader
+    /// answers again. The reader does not claim to hold the writer's state
+    /// above a position it did not apply, and the position stays
+    /// re-requestable.
+    ///
+    /// The naming is bounded, like every other hole: a peer that sends
+    /// refusable entries does not make the reader's memory grow.
+    ///
+    /// See RFC-0978 §The requirements, R9, R10 and R17.
+    pub fn record_missing(&mut self, epoch: u64, lsn: u64) {
+        if lsn == 0 {
+            return;
+        }
+        let named = self.missing.entry(epoch).or_default().len() as u64;
+        let room = MAX_NAMED_HOLES.saturating_sub(named);
+        if room == 0 {
+            // The budget is spent. The position is not named, and the
+            // reader's watermark still does not move over it, because the
+            // position was never applied.
+            return;
+        }
+        self.missing.entry(epoch).or_default().insert(lsn);
+    }
+
     /// Whether the reader already tracks as many **writers** as it will.
     ///
     /// The check is made **before** any state is created for the writer, so
