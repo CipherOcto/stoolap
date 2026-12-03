@@ -183,6 +183,31 @@ impl AppliedKeys {
                 },
             );
             self.highest.insert(epoch, lsn);
+            if opening < lsn {
+                // The positions **between** the hole and the key the reader
+                // applied are missing too: the reader does not hold them,
+                // and the watermark must not move over them.
+                //
+                // The naming is bounded like every other hole.
+                let named = self.missing.entry(epoch).or_default().len() as u64;
+                let room = MAX_NAMED_HOLES.saturating_sub(named);
+                let span = lsn - opening - 1;
+                if span <= room {
+                    let missing = self.missing.entry(epoch).or_default();
+                    for key in (opening + 1)..lsn {
+                        missing.insert(key);
+                    }
+                } else if room > 0 {
+                    let named_end = opening + room;
+                    let missing = self.missing.entry(epoch).or_default();
+                    for key in (opening + 1)..=named_end {
+                        missing.insert(key);
+                    }
+                    self.record_hole(epoch, named_end + 1, lsn - 1);
+                } else {
+                    self.record_hole(epoch, opening + 1, lsn - 1);
+                }
+            }
             if lowest_hole == Some(lsn) {
                 // The key the reader applies now is the hole it named: the
                 // hole closes.
@@ -1164,5 +1189,28 @@ mod tests {
         assert_eq!(keys.watermark(1), 6);
         assert!(keys.missing(1).is_empty());
         assert!(keys.is_contiguous(1));
+    }
+
+    #[test]
+    fn the_run_does_not_open_over_positions_the_reader_does_not_hold() {
+        // A hole below the applied key, and the positions between them, are
+        // all missing: the reader does not hold them, and the watermark must
+        // not move over them.
+        let mut keys = AppliedKeys::default();
+        keys.record_missing(1, 5);
+
+        // The next entry is applied, and the run opens below the hole.
+        assert_eq!(keys.observe(1, 10), KeyOutcome::Gap);
+        assert_eq!(keys.watermark(1), 4);
+        assert!(
+            keys.missing(1).contains(&6),
+            "the positions between the hole and the applied key are missing"
+        );
+
+        // Filling the hole does not move the watermark over the positions
+        // that are still missing.
+        assert_eq!(keys.observe(1, 5), KeyOutcome::Applied);
+        assert_eq!(keys.watermark(1), 5, "the watermark stops at the next hole");
+        assert!(!keys.is_contiguous(1));
     }
 }
