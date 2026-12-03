@@ -441,6 +441,21 @@ impl AppliedKeys {
         if lsn == 0 {
             return;
         }
+        // A position the reader **already applied** is not named: the peer
+        // will not send it again, and a name that never clears would hold
+        // the reader's watermark below a position it holds, for good.
+        let contiguous = self.contiguous.get(&epoch).copied().unwrap_or(0);
+        if lsn <= contiguous {
+            return;
+        }
+        // The writer is bounded like any other, and the bound is checked
+        // before the state is created: a peer that names a new epoch on
+        // every entry it refuses must not make the reader hold a row of
+        // state for every epoch it named.
+        if self.tracks_too_many_writers(epoch) {
+            return;
+        }
+        self.track_writer(epoch);
         let named = self.missing.entry(epoch).or_default().len() as u64;
         let room = MAX_NAMED_HOLES.saturating_sub(named);
         if room == 0 {

@@ -1049,6 +1049,15 @@ impl MVCCEngine {
         use crate::storage::mvcc::persistence::{deserialize_row_payload, IndexMetadata};
         use crate::storage::mvcc::wal_manager::WALOperationType;
 
+        // Whether the entry was **applied**. The recovery is tolerant: an
+        // entry it cannot apply is skipped rather than fatal, and a skipped
+        // entry is **not** recorded as applied — the reader's watermark does
+        // not move over a position the reader did not apply, and the reader
+        // does not claim to hold the writer's state above it.
+        //
+        // See RFC-0978 §The requirements, R9 and R10.
+        let mut applied = true;
+
         if mode == ApplyMode::Replicated {
             // An entry that carries **no writer's key** is refused.
             //
@@ -1986,6 +1995,7 @@ impl MVCCEngine {
                                                     false,
                                                 );
                                             }
+                                            self.record_missing_position(&entry);
                                             return Err(Error::WalEntryLsnRegression {
                                                 expected: watermark,
                                                 actual: entry.writer_lsn,
@@ -2160,23 +2170,22 @@ impl MVCCEngine {
                                             "recovery: a peer's delete names a row this \
                                              reader wrote, and it is left alone"
                                         );
-                                        // The entry was **not** applied, and
-                                        // the reader says so by failing: the
-                                        // writer's key is not recorded as
-                                        // applied, so the reader's watermark
-                                        // does not move over a position the
-                                        // reader did not apply.
+                                        // The entry was **not** applied,
+                                        // and the reader says so by not
+                                        // recording it: the writer's key is
+                                        // not recorded as applied, so the
+                                        // reader's watermark does not move
+                                        // over a position the reader did not
+                                        // apply.
+                                        //
+                                        // The recovery is tolerant — an entry
+                                        // it cannot apply is skipped rather
+                                        // than fatal — so this is a skip and
+                                        // not a failure.
                                         //
                                         // See RFC-0978 §The requirements,
                                         // R9, R10 and R22.
-                                        return Err(Error::WalEntryDestructiveRefused {
-                                            table: table_name.clone(),
-                                            operation: "Delete".to_string(),
-                                            detail: format!(
-                                                "recovery: the peer's delete names row {row_id}, \
-                                                 which this reader wrote"
-                                            ),
-                                        });
+                                        applied = false;
                                     } else {
                                         store.mark_deleted_with_origin(
                                             row_id,
@@ -2194,7 +2203,7 @@ impl MVCCEngine {
                                     // other row instead.
                                     //
                                     // And the entry was **not** applied, so
-                                    // the reader says so by failing: the
+                                    // the reader does not record it: the
                                     // writer's key is not recorded as
                                     // applied, and the reader's watermark does
                                     // not move over a position the reader did
@@ -2207,12 +2216,7 @@ impl MVCCEngine {
                                         "recovery: a peer's delete names a key this reader \
                                          does not hold, and it is skipped"
                                     );
-                                    return Err(Error::WalEntryDecode {
-                                        table: table_name.clone(),
-                                        detail: "recovery: the peer's delete names a key this \
-                                                 reader does not hold"
-                                            .to_string(),
-                                    });
+                                    applied = false;
                                 }
                             }
                         }
@@ -2232,6 +2236,7 @@ impl MVCCEngine {
                             error = %e,
                             "recovery: skipping a delete for a table this engine does not have"
                         );
+                        applied = false;
                     }
                 }
             }
@@ -2283,6 +2288,7 @@ impl MVCCEngine {
                         error = %e,
                         "recovery: skipping an ALTER TABLE the reader could not apply"
                     );
+                    applied = false;
                 }
             }
             WALOperationType::CreateView => {
@@ -2358,6 +2364,7 @@ impl MVCCEngine {
                             error = %e,
                             "recovery: skipping a truncate for a table this engine does not have"
                         );
+                        applied = false;
                     }
                 }
             }
@@ -2396,7 +2403,7 @@ impl MVCCEngine {
         // restarts rebuilds it from its own log rather than from a side file.
         //
         // See RFC-0978 §The requirements, R3, R10 and R14.
-        if mode == ApplyMode::Recovery {
+        if mode == ApplyMode::Recovery && applied {
             self.observe_writer_key(entry.writer_epoch, entry.writer_lsn);
         }
 
@@ -9864,12 +9871,13 @@ mod tests {
         let mut entry = delete_entry(7, 1, 1, vec![Value::integer(1), Value::text("mine")]);
         entry.flags = WalFlags::REMOTE;
 
-        // The replay reports the refusal: the entry was **not** applied, and
-        // the reader says so, so the writer's key is not recorded as applied
-        // and the reader's watermark does not move over it.
+        // The recovery is tolerant: the entry is **skipped**, not fatal, and
+        // the reader does not record it — the writer's key is not recorded
+        // as applied, so the reader's watermark does not move over a
+        // position the reader did not apply.
         engine
             .apply_wal_entry_mode(entry, ApplyMode::Recovery)
-            .expect_err("the peer's delete names a row this reader wrote");
+            .expect("the recovery is tolerant");
 
         // The reader's own row is still the reader's own row, and it is not
         // deleted.
