@@ -2373,13 +2373,23 @@ impl MVCCEngine {
         }
         let claimed = {
             let mut keys = self.applied_keys.lock().unwrap();
-            // The writer is tracked **before** the claim, because the claim
-            // is what creates the reader's state for that writer. The
-            // writer's epoch arrives from a peer, so the reader tracks a
-            // bounded number of writers and forgets the least recently used
-            // one when it has to.
+            // The reader's state for a writer is bounded, and the check is
+            // made **before** the claim, because the claim is what creates
+            // that state. The writer's epoch arrives from a peer, so a peer
+            // that named a new epoch on every entry would make the reader's
+            // per-writer state grow however many epochs it named.
             //
             // See RFC-0978 §The requirements, R9 and R24.
+            if keys.tracks_too_many_writers(entry.writer_epoch) {
+                drop(keys);
+                return Err(Error::WalEntryTooManyWriters {
+                    tracked: crate::storage::mvcc::applied_keys::MAX_TRACKED_EPOCHS,
+                    detail: format!(
+                        "the entry names writer epoch {}, which this reader does not track",
+                        entry.writer_epoch
+                    ),
+                });
+            }
             keys.track_writer(entry.writer_epoch);
             keys.claim_entry(entry.writer_epoch, entry.writer_lsn, *digest)
         };
@@ -9861,28 +9871,25 @@ mod tests {
                 .expect("the writes must be applied");
         }
 
-        // And the next epoch is applied: the reader forgets the least
-        // recently used writer rather than locking the new one out.
+        // And the next epoch is refused, and the refusal says why.
         let mut entry = keyed_insert(cap as u64 + 1, 1, (cap + 1) as i64, "row");
         entry.writer_epoch = cap as u64 + 1;
-        engine
+        let err = engine
             .apply_wal_entry_bytes(&entry.encode())
-            .expect("the write must be applied");
+            .expect_err("the reader tracks a bounded number of writers");
+        assert!(
+            err.to_string().contains("writers"),
+            "the refusal must say why: {err}"
+        );
 
+        // And no state was created for it.
         let keys = engine.applied_keys.lock().unwrap();
         assert_eq!(
             keys.tracked_writers(),
             cap,
             "the reader tracks a bounded number of writers"
         );
-        assert!(
-            keys.base(1).is_none(),
-            "the least recently used writer is forgotten"
-        );
-        assert!(
-            keys.base(cap as u64 + 1).is_some(),
-            "and the new writer is tracked"
-        );
+        assert!(keys.base(cap as u64 + 1).is_none(), "and it is not tracked");
 
         engine.close_engine().unwrap();
     }

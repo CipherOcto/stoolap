@@ -305,6 +305,20 @@ pub enum Error {
         writer_lsn: u64,
     },
 
+    /// The reader already tracks as many **writers** as it will track, and
+    /// the entry names another one.
+    ///
+    /// The writer epoch arrives from a peer, so a peer that names a new
+    /// epoch on every entry would make the reader hold a row of state for
+    /// every epoch it never saw. The reader tracks a bounded number of
+    /// writers, and an entry for another one is refused and reported.
+    ///
+    /// See RFC-0978 §The requirements, R9 and R24.
+    #[error(
+        "the reader tracks {tracked} writers already, and the entry names another one: {detail}"
+    )]
+    WalEntryTooManyWriters { tracked: usize, detail: String },
+
     /// The row's authority did not verify: the signature over the signed
     /// bytes does not verify, or the content address does not match those
     /// bytes.
