@@ -2042,6 +2042,18 @@ impl MVCCEngine {
                             // replicated write, however it arrives.
                             //
                             // See RFC-0978 §The requirements, R1, R12 and R22.
+                            // A **remote** entry takes the store's apply
+                            // lock, exactly as the replicated apply does:
+                            // the row is found and the tombstone is
+                            // installed, and those two steps are one step.
+                            //
+                            // See RFC-0978 §The requirements, R6.
+                            let _replicated_apply_guard = if remote {
+                                Some(store.replicated_apply_guard())
+                            } else {
+                                None
+                            };
+
                             let target_row_id = if remote {
                                 match deserialize_row_payload(&entry.data) {
                                     Ok(decoded) => {
