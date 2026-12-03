@@ -1812,6 +1812,35 @@ impl MVCCEngine {
                                                 row_id
                                             }
                                             None => {
+                                                // The row is not held, and the
+                                                // delete is refused. If the
+                                                // delete is **below** the run
+                                                // the reader opened, the
+                                                // refusal is not the end of
+                                                // it: the reader's own opening
+                                                // was too high, the keys
+                                                // between are a hole the
+                                                // reader did not know it had,
+                                                // and the hole is named and
+                                                // the watermark drops below
+                                                // it.
+                                                //
+                                                // The insert says this as
+                                                // loudly as it can, and the
+                                                // delete says it too.
+                                                //
+                                                // See RFC-0978 §The
+                                                // requirements, R4, R10 and
+                                                // R17.
+                                                {
+                                                    let mut keys =
+                                                        self.applied_keys.lock().unwrap();
+                                                    keys.observe_below_base(
+                                                        entry.writer_epoch,
+                                                        entry.writer_lsn,
+                                                        false,
+                                                    );
+                                                }
                                                 return Err(Error::WalEntryDecode {
                                                     table: table_name,
                                                     detail: "the delete names a key the \
@@ -2351,6 +2380,25 @@ impl MVCCEngine {
         }
         let outcome = {
             let mut keys = self.applied_keys.lock().unwrap();
+            // The reader's state for a writer is bounded, and the bound is
+            // checked before it is created. The replay of a local log is
+            // not exempt: the log holds the entries a peer sent, and a peer
+            // that named a new epoch on every entry would grow the reader's
+            // per-writer state across every restart.
+            //
+            // A writer beyond the bound is not tracked, and the reader
+            // records nothing for it: the reader then claims less than it
+            // holds, which is the safe side.
+            //
+            // See RFC-0978 §The requirements, R9 and R24.
+            if keys.tracks_too_many_writers(writer_epoch) {
+                tracing::warn!(
+                    writer_epoch = writer_epoch,
+                    "the reader tracks a bounded number of writers, and this one is not \
+                     tracked"
+                );
+                return;
+            }
             keys.observe(writer_epoch, writer_lsn)
         };
         if outcome == KeyOutcome::Gap {
@@ -5651,6 +5699,26 @@ impl MVCCEngine {
             ));
         }
 
+        // The **writer** is bounded like any other, and the bound is
+        // checked **before** anything is installed: a refused install must
+        // not leave rows and tables behind for a writer the reader refuses
+        // to track, because the reader would then serve those rows while
+        // telling the peer it holds nothing of that writer.
+        //
+        // See RFC-0978 §The requirements, R9, R13 and R24.
+        {
+            let keys = self.applied_keys.lock().unwrap();
+            if keys.tracks_too_many_writers(writer_epoch) {
+                return Err(Error::WalEntryTooManyWriters {
+                    tracked: crate::storage::mvcc::applied_keys::MAX_TRACKED_EPOCHS,
+                    detail: format!(
+                        "the snapshot names writer epoch {writer_epoch}, which this reader does \
+                         not track"
+                    ),
+                });
+            }
+        }
+
         let mut install = SnapshotInstall {
             cut,
             tables: Vec::new(),
@@ -5773,26 +5841,10 @@ impl MVCCEngine {
         // The reader's watermark is the cut — never the writer's current LSN.
         // The gap between the cut and the writer's current LSN is
         // re-requestable.
-        //
-        // The **writer** is bounded like any other: the epoch arrives from
-        // the peer, and a peer that named a new epoch on every snapshot
-        // would make the reader hold a row of state for every epoch it
-        // never saw. The install is refused rather than half-done.
-        //
-        // See RFC-0978 §The requirements, R9, R13 and R24.
-        {
-            let mut keys = self.applied_keys.lock().unwrap();
-            if keys.tracks_too_many_writers(writer_epoch) {
-                return Err(Error::WalEntryTooManyWriters {
-                    tracked: crate::storage::mvcc::applied_keys::MAX_TRACKED_EPOCHS,
-                    detail: format!(
-                        "the snapshot names writer epoch {writer_epoch}, which this reader does \
-                         not track"
-                    ),
-                });
-            }
-            keys.install_cut(writer_epoch, cut);
-        }
+        self.applied_keys
+            .lock()
+            .unwrap()
+            .install_cut(writer_epoch, cut);
 
         Ok(install)
     }
@@ -9976,6 +10028,62 @@ mod tests {
         // The hole is named, and the watermark drops below it: the reader
         // does not claim to hold the writer's state above a hole it has just
         // discovered.
+        let keys = engine.applied_keys.lock().unwrap();
+        assert_eq!(
+            keys.watermark(7),
+            4,
+            "the watermark sits below the hole the reader has found"
+        );
+        assert!(
+            keys.missing(7).contains(&5),
+            "the delete is one of the entries to ask for again"
+        );
+        assert!(
+            !keys.is_contiguous(7),
+            "the reader does not hold the writer's state at 10"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A peer's **delete** for a key the reader does not hold names the hole
+    /// it found.
+    ///
+    /// The delete is refused, and the refusal is not the end of it: if the
+    /// delete is below the run the reader opened, the run opens lower, the
+    /// hole is named, and the watermark drops below it. A reader that kept a
+    /// base it has evidence is too high tells its peers it holds the
+    /// writer's state unbroken, while a row the writer has deleted never
+    /// arrives.
+    ///
+    /// See RFC-0978 §The requirements, R4, R10 and R17.
+    #[test]
+    fn a_delete_for_a_key_the_reader_does_not_hold_names_the_hole() {
+        let engine = engine_with_users();
+
+        // The run opens at the writer's key 10.
+        let insert = keyed_insert(7, 10, 1, "row");
+        engine
+            .apply_wal_entry_bytes(&insert.encode())
+            .expect("the write must be applied");
+        assert_eq!(
+            engine.applied_keys.lock().unwrap().watermark(7),
+            10,
+            "the reader holds the writer's state at 10"
+        );
+
+        // A delete for a key the reader does not hold, at the writer's key 5.
+        let mut delete = delete_entry(7, 5, 99, vec![Value::integer(99), Value::text("row")]);
+        delete.writer_epoch = 7;
+        let err = engine
+            .apply_wal_entry_bytes(&delete.encode())
+            .expect_err("the reader does not hold that key");
+        assert!(
+            err.to_string().contains("does not hold"),
+            "the refusal must say why: {err}"
+        );
+
+        // The hole is named, and the watermark drops below it.
         let keys = engine.applied_keys.lock().unwrap();
         assert_eq!(
             keys.watermark(7),
