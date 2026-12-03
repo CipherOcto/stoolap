@@ -31,7 +31,18 @@
 //! The base is the reader's honest statement of where its run begins; a gap is
 //! a hole *inside* the run, never a hole the reader was never meant to have.
 //!
-//! See RFC-0978 §The requirements, R3, R10, R14, R19 and R20.
+//! **A base the writer attested is a different thing from a base the reader
+//! assumed.** The writer's log is truncated: it cannot serve the entries it no
+//! longer holds, and a reader that opened its run at the first entry it
+//! received would then claim the writer's whole state at that key — a state
+//! the writer itself can no longer produce. So the writer **publishes** where
+//! its run starts, and the reader opens its run there. An opening the reader
+//! took from an entry it merely received is **not attested**: the keys below
+//! it are named as missing, because the reader does not know that they are
+//! retired, and the reader must not report that it holds the writer's state
+//! there.
+//!
+//! See RFC-0978 §The requirements, R3, R10, R14, R19, R20 and R23.
 
 use std::collections::{BTreeMap, BTreeSet};
 /// The most holes a run may name at once.
@@ -86,6 +97,23 @@ pub struct AppliedKeys {
     /// The key the applied run opens at, per writer epoch. This is the
     /// snapshot cut, or the first entry the reader applied for that epoch.
     base: BTreeMap<u64, u64>,
+    /// The **attested opening** of the run, per writer epoch.
+    ///
+    /// An opening the writer attested: the cut a snapshot installed, or the
+    /// point the writer **published** for that epoch. An opening the reader
+    /// took from an entry it merely received is not attested, and a reader
+    /// that holds such an opening must not report that it holds the writer's
+    /// state there.
+    ///
+    /// The keys below an attested opening are the writer's **retired**
+    /// history: the writer published that it no longer holds them, so they
+    /// are not the reader's holes and the reader does not ask for them. The
+    /// keys below an opening that is **not** attested are the reader's
+    /// holes — the reader does not know that they are retired, so it names
+    /// them and asks.
+    ///
+    /// See RFC-0978 §The requirements, R10, R13 and R23.
+    attested: BTreeMap<u64, u64>,
     /// The last **contiguous** writer key applied, per writer epoch. This is
     /// the reader's watermark for that writer: the state it can honestly
     /// claim to hold.
@@ -144,6 +172,176 @@ pub struct AppliedKeys {
 }
 
 impl AppliedKeys {
+    /// The point the writer's run for this epoch **starts at**, as the
+    /// writer published it.
+    ///
+    /// The writer **publishes** it, and the reader opens its run there. A
+    /// writer's log is truncated: it cannot serve the entries it no longer
+    /// holds, and a reader that opened its run at the first key it received
+    /// would then claim the writer's whole state at that key — a state the
+    /// writer itself can no longer produce.
+    ///
+    /// So the opening is **attested**: the writer says where its run begins.
+    /// The keys below it are the writer's **retired** history — the writer
+    /// published that it no longer holds them — so they are not the reader's
+    /// holes, and the reader does not ask for them. The keys **between** the
+    /// opening and the first entry the reader received are holes the reader
+    /// must still fill, and the watermark sits below them until they arrive.
+    ///
+    /// The call may come before the run's entries are applied, or after the
+    /// run opened at an entry the reader merely received. A start that
+    /// arrives after the run opened can still lower the opening, and the
+    /// keys between are named as the holes they are. A start that arrives
+    /// for a run the reader opened at the very key it published **retires**
+    /// the keys the reader had named below it: they are the writer's
+    /// history, not the reader's holes, and the reader may then say that it
+    /// holds the writer's state.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R23.
+    pub fn note_start(&mut self, epoch: u64, start: u64) {
+        if start == 0 {
+            return;
+        }
+        self.track_writer(epoch);
+        // A snapshot's cut is a **floor**: the snapshot carries everything up
+        // to it, so a published start below the cut names nothing the reader
+        // lacks, and the cut does not move.
+        //
+        // See RFC-0978 §The requirements, R13 and R23.
+        if let Some(cut) = self.cuts.get(&epoch).copied() {
+            if start <= cut {
+                return;
+            }
+        }
+        // The attested opening is the **lower** of the ones the writer has
+        // given: a writer that published two starts has a run that begins
+        // at the earlier of them, and the reader must not claim more than
+        // the earlier one gives it.
+        let attested = match self.attested.get(&epoch).copied() {
+            Some(previous) => previous.min(start),
+            None => start,
+        };
+        self.attested.insert(epoch, attested);
+        let base = self.base.get(&epoch).copied();
+        // The keys below the opening are retired: they are the writer's
+        // history, and the reader does not ask for them. The boundary is the
+        // **effective** opening — the lower of the run's opening and the
+        // attested one — because a key below either of them is a key the
+        // writer's run does not cover.
+        let boundary = match base {
+            Some(base) => base.min(attested),
+            None => attested,
+        };
+        self.retire_below(epoch, boundary);
+        match base {
+            // The run has not opened yet: it opens at the published start,
+            // and the reader holds none of it yet.
+            None => {
+                self.base.insert(epoch, attested);
+                self.contiguous.insert(epoch, attested.saturating_sub(1));
+            }
+            // The published start is **lower** than the run's opening: the
+            // writer has more of its run than the reader thought, and the
+            // keys between are the reader's to fill.
+            Some(base) if attested < base => {
+                self.base.insert(epoch, attested);
+                self.contiguous.insert(epoch, attested.saturating_sub(1));
+                self.name_missing_span(epoch, attested, base - 1);
+            }
+            // The run already opens at or below the published start: the
+            // opening does not move, and the reader's claim is the one it
+            // can make.
+            Some(_) => {}
+        }
+    }
+
+    /// Whether the run's opening is a cut the writer **attested**.
+    ///
+    /// An opening the reader took from an entry it merely received is not
+    /// attested, and a reader that holds such an opening must not report
+    /// that it holds the writer's state there. An opening the writer
+    /// attested — a snapshot's cut, or the point the writer published for
+    /// that epoch — is.
+    ///
+    /// The **epoch's own first key** is attested by the epoch itself: a
+    /// writer's number space starts at one, so a run that opens at one has
+    /// nothing below it, and there is no retired history to be mistaking
+    /// for a hole.
+    ///
+    /// See RFC-0978 §The requirements, R23.
+    fn opening_is_attested(&self, epoch: u64) -> bool {
+        let Some(base) = self.base.get(&epoch).copied() else {
+            return false;
+        };
+        if base == 1 {
+            return true;
+        }
+        matches!(self.attested.get(&epoch).copied(), Some(attested) if attested <= base)
+    }
+
+    /// Retire the keys **below** a boundary: they are the writer's history,
+    /// not the reader's holes.
+    ///
+    /// A named key below the boundary stops being named, and a wide hole
+    /// below the boundary is dropped or clipped. The reader does not ask for
+    /// what the writer published that it no longer holds.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R23.
+    fn retire_below(&mut self, epoch: u64, boundary: u64) {
+        if let Some(missing) = self.missing.get_mut(&epoch) {
+            missing.retain(|key| *key >= boundary);
+        }
+        let Some(ranges) = self.holes.get_mut(&epoch) else {
+            return;
+        };
+        let mut kept: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges.iter() {
+            if *end < boundary {
+                // The whole range is retired.
+                continue;
+            }
+            if *start < boundary {
+                // The range straddles the boundary: the part below it is
+                // retired, and the rest is still a hole.
+                kept.push((boundary, *end));
+                continue;
+            }
+            kept.push((*start, *end));
+        }
+        *ranges = kept;
+    }
+
+    /// Name a span of keys the reader does not hold, within the bound.
+    ///
+    /// The span is named key by key while there is room for it, and as a
+    /// **range** when there is not: a peer that chose two numbers must not
+    /// be able to make the reader name two million keys.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R21.
+    fn name_missing_span(&mut self, epoch: u64, from: u64, to: u64) {
+        if from > to {
+            return;
+        }
+        let named = self.missing.entry(epoch).or_default().len() as u64;
+        let room = MAX_NAMED_HOLES.saturating_sub(named);
+        let span = to - from + 1;
+        if span <= room {
+            let missing = self.missing.entry(epoch).or_default();
+            for key in from..=to {
+                missing.insert(key);
+            }
+        } else if room > 0 {
+            let named_end = from + room - 1;
+            let missing = self.missing.entry(epoch).or_default();
+            for key in from..=named_end {
+                missing.insert(key);
+            }
+            self.record_hole(epoch, named_end + 1, to);
+        } else {
+            self.record_hole(epoch, from, to);
+        }
+    }
+
     /// Record the arrival of the writer key `(epoch, lsn)`.
     ///
     /// The outcome says what the arrival means for the reader's claim: it
@@ -189,24 +387,19 @@ impl AppliedKeys {
                 // and the watermark must not move over them.
                 //
                 // The naming is bounded like every other hole.
-                let named = self.missing.entry(epoch).or_default().len() as u64;
-                let room = MAX_NAMED_HOLES.saturating_sub(named);
-                let span = lsn - opening - 1;
-                if span <= room {
-                    let missing = self.missing.entry(epoch).or_default();
-                    for key in (opening + 1)..lsn {
-                        missing.insert(key);
-                    }
-                } else if room > 0 {
-                    let named_end = opening + room;
-                    let missing = self.missing.entry(epoch).or_default();
-                    for key in (opening + 1)..=named_end {
-                        missing.insert(key);
-                    }
-                    self.record_hole(epoch, named_end + 1, lsn - 1);
-                } else {
-                    self.record_hole(epoch, opening + 1, lsn - 1);
-                }
+                self.name_missing_span(epoch, opening + 1, lsn - 1);
+            }
+            // The keys **below** the opening are the reader's holes too,
+            // unless the opening is one the writer attested. An opening the
+            // reader took from an entry it merely received says nothing
+            // about the keys below it: the reader does not know that they
+            // are the writer's retired history, so it names them and asks
+            // for them. A snapshot's cut covers them, and the writer's
+            // published start retires them.
+            //
+            // See RFC-0978 §The requirements, R10 and R23.
+            if !self.opening_is_attested(epoch) && opening > 1 {
+                self.name_missing_span(epoch, 1, opening - 1);
             }
             if lowest_hole == Some(lsn) {
                 // The key the reader applies now is the hole it named: the
@@ -275,24 +468,7 @@ impl AppliedKeys {
         //
         // See RFC-0978 §The requirements, R10 and R21.
         let next = contiguous + 1;
-        let named = self.missing.entry(epoch).or_default().len() as u64;
-        let room = MAX_NAMED_HOLES.saturating_sub(named);
-        let span = lsn - next;
-        if span <= room {
-            let missing = self.missing.entry(epoch).or_default();
-            for key in next..lsn {
-                missing.insert(key);
-            }
-        } else if room > 0 {
-            let named_end = next + room - 1;
-            let missing = self.missing.entry(epoch).or_default();
-            for key in next..=named_end {
-                missing.insert(key);
-            }
-            self.record_hole(epoch, named_end + 1, lsn - 1);
-        } else {
-            self.record_hole(epoch, next, lsn - 1);
-        }
+        self.name_missing_span(epoch, next, lsn - 1);
         if lsn > highest {
             self.highest.insert(epoch, lsn);
         }
@@ -422,6 +598,16 @@ impl AppliedKeys {
         // The cut is the run's floor, and it does not move: the snapshot
         // carries everything up to it.
         self.cuts.insert(epoch, cut);
+        // A snapshot's cut is an **attested** opening: the writer's own
+        // state at the cut is what the snapshot carries, and the keys below
+        // it are covered by it.
+        //
+        // See RFC-0978 §The requirements, R13 and R23.
+        let attested = match self.attested.get(&epoch).copied() {
+            Some(previous) => previous.min(cut),
+            None => cut,
+        };
+        self.attested.insert(epoch, attested);
     }
 
     /// The key the applied run opens at for a writer.
@@ -566,22 +752,49 @@ impl AppliedKeys {
         self.last_seen.len()
     }
 
-    /// Whether the reader holds the writer's state at its watermark.
+    /// Whether the reader's hold of the writer's state is **unbroken**.
+    ///
+    /// A hole **inside** the run breaks it: the reader holds the writer's
+    /// state up to the hole and a fragment above it, and a peer that read
+    /// the cut alone would take that for completeness.
+    ///
+    /// A hole **below** the run's opening does not break it: the keys below
+    /// the opening are not part of the run the reader holds. They are
+    /// named — the reader does not know that they are the writer's retired
+    /// history — and they are asked for, but the reader's claim is scoped
+    /// to the run.
+    ///
+    /// See RFC-0978 §The requirements, R10, R17 and R23.
     pub fn is_contiguous(&self, epoch: u64) -> bool {
-        if self
-            .missing
-            .get(&epoch)
-            .map(|m| !m.is_empty())
-            .unwrap_or(false)
-        {
-            return false;
+        // No base means no run: the reader holds nothing of this writer.
+        let base = self.base.get(&epoch).copied().unwrap_or(0);
+        // A named hole at or above the opening is a hole of the run.
+        if let Some(missing) = self.missing.get(&epoch) {
+            if missing.iter().any(|key| *key >= base) {
+                return false;
+            }
         }
         // A hole that is too wide to name is still a hole.
-        !self
-            .holes
-            .get(&epoch)
-            .map(|r| !r.is_empty())
-            .unwrap_or(false)
+        if let Some(ranges) = self.holes.get(&epoch) {
+            if ranges.iter().any(|(_, end)| *end >= base) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether the reader holds the writer's state at its watermark.
+    ///
+    /// Two things must hold. The hold must be **unbroken**: no hole sits
+    /// above the cut. And the run's opening must be a cut the writer
+    /// **attested**: a reader that opened its run at an entry it merely
+    /// received does not know that the keys below it are the writer's
+    /// retired history, so it names them as missing and it does not claim
+    /// the writer's state.
+    ///
+    /// See RFC-0978 §The requirements, R10, R17 and R23.
+    pub fn holds_writer_state(&self, epoch: u64) -> bool {
+        self.is_contiguous(epoch) && self.opening_is_attested(epoch)
     }
 
     /// Whether the reader already applied a **different** entry at this writer
@@ -675,8 +888,10 @@ impl AppliedKeys {
         // See RFC-0978 §The requirements, R10 and R21.
         let (span_start, span_end) = if held {
             // The reader holds the key: the run opens there, and the keys
-            // between it and the old opening are the hole.
+            // between it and the old opening are the hole. The key itself is
+            // not a hole any more — the reader holds it.
             self.contiguous.insert(epoch, lsn);
+            self.clear_hole(epoch, lsn);
             (lsn + 1, base - 1)
         } else {
             // The reader does **not** hold the key: it was refused, and it
@@ -686,22 +901,7 @@ impl AppliedKeys {
             (lsn, base - 1)
         };
         if span_end >= span_start {
-            let named = self.missing.entry(epoch).or_default().len() as u64;
-            let room = MAX_NAMED_HOLES.saturating_sub(named);
-            let span = span_end - span_start + 1;
-            if span <= room {
-                let missing = self.missing.entry(epoch).or_default();
-                for key in span_start..=span_end {
-                    missing.insert(key);
-                }
-            } else {
-                let named_end = span_start + room - 1;
-                let missing = self.missing.entry(epoch).or_default();
-                for key in span_start..=named_end {
-                    missing.insert(key);
-                }
-                self.record_hole(epoch, named_end + 1, span_end);
-            }
+            self.name_missing_span(epoch, span_start, span_end);
         }
         true
     }
@@ -803,13 +1003,20 @@ impl AppliedKeys {
     /// base are not missing: a reader that joined a writer's stream partway
     /// through does not hold them and must not ask for them.
     ///
-    /// See RFC-0978 §The requirements, R10 and R17.
+    /// That last sentence holds only where the base is a cut the writer
+    /// **attested**. A base the reader took from an entry it merely
+    /// received is not attested: the reader does not know that the keys
+    /// below it are the writer's retired history, so it names them as
+    /// missing and it must not report that it holds the writer's state
+    /// there.
+    ///
+    /// See RFC-0978 §The requirements, R10, R17 and R23.
     pub fn held_state(&self, epoch: u64) -> Option<HeldWriterState> {
         // No base means no run: the reader holds nothing of this writer.
         self.base.get(&epoch)?;
         Some(HeldWriterState {
             held_lsn: self.watermark(epoch),
-            holds_state: self.is_contiguous(epoch),
+            holds_state: self.is_contiguous(epoch) && self.opening_is_attested(epoch),
         })
     }
 }
@@ -896,18 +1103,124 @@ mod tests {
     }
 
     #[test]
-    fn the_run_opens_at_the_first_applied_key() {
-        // A reader that joined the writer's stream partway through does not
-        // hold the keys below its first entry, and must not claim to be
-        // missing them: the run opens there.
+    fn an_opening_the_reader_assumed_names_the_keys_below_it() {
+        // A reader that joined the writer's stream partway through opens its
+        // run at the first entry it received — an opening **nothing
+        // attests**. The keys below it are named missing: the reader does
+        // not know that they are the writer's retired history, and it must
+        // not claim that it holds the writer's state there.
+        //
+        // See RFC-0978 §The requirements, R10 and R23.
         let mut keys = AppliedKeys::default();
         assert_eq!(keys.observe(1, 500), KeyOutcome::Applied);
         assert_eq!(keys.watermark(1), 500);
         assert_eq!(keys.base(1), Some(500));
-        assert!(keys.missing(1).is_empty());
+        let missing = keys.missing(1);
+        assert_eq!(missing.len(), 499, "the keys below the opening are named");
+        assert_eq!(missing.first(), Some(&1));
+        assert_eq!(missing.last(), Some(&499));
+        assert!(
+            !keys.holds_writer_state(1),
+            "the opening is not attested, so the reader does not hold the writer's state"
+        );
         // And the next key continues it.
         assert_eq!(keys.observe(1, 501), KeyOutcome::Applied);
         assert_eq!(keys.watermark(1), 501);
+    }
+
+    #[test]
+    fn a_published_start_attests_the_opening() {
+        // The writer publishes where its run starts, and the reader opens
+        // its run there: the keys below are the writer's **retired**
+        // history, not the reader's holes, and the reader may say that it
+        // holds the writer's state.
+        //
+        // See RFC-0978 §The requirements, R23.
+        let mut keys = AppliedKeys::default();
+        keys.note_start(1, 500);
+        assert_eq!(keys.base(1), Some(500));
+        assert_eq!(keys.watermark(1), 499, "the reader holds none of it yet");
+        assert!(keys.missing(1).is_empty());
+
+        assert_eq!(keys.observe(1, 500), KeyOutcome::Applied);
+        assert_eq!(keys.observe(1, 501), KeyOutcome::Applied);
+        assert_eq!(keys.watermark(1), 501);
+        assert!(keys.missing(1).is_empty());
+        assert!(
+            keys.holds_writer_state(1),
+            "the opening is attested, and the run is unbroken"
+        );
+    }
+
+    #[test]
+    fn a_published_start_retires_the_keys_the_reader_named_below_it() {
+        // The reader opened its run at an entry it merely received and named
+        // the keys below it as missing. The writer then published the
+        // starting point of its run — the very key the reader opened at —
+        // and the keys below it are the writer's history, not the reader's
+        // holes. The reader stops asking for them, and may say that it
+        // holds the writer's state.
+        //
+        // See RFC-0978 §The requirements, R23.
+        let mut keys = AppliedKeys::default();
+        keys.observe(1, 500);
+        keys.observe(1, 501);
+        assert_eq!(keys.missing(1).len(), 499);
+        assert!(!keys.holds_writer_state(1));
+
+        keys.note_start(1, 500);
+        assert!(keys.missing(1).is_empty(), "the keys below are retired");
+        assert_eq!(keys.watermark(1), 501, "the watermark does not move");
+        assert!(keys.holds_writer_state(1), "the opening is attested now");
+    }
+
+    #[test]
+    fn a_published_start_below_the_opening_names_the_keys_between() {
+        // The writer's run starts **lower** than the reader thought: the
+        // keys between the published start and the reader's opening are
+        // inside the run, and the reader does not hold them. They are named
+        // as the holes they are, and the watermark sits below them.
+        //
+        // See RFC-0978 §The requirements, R10 and R23.
+        let mut keys = AppliedKeys::default();
+        keys.observe(1, 500);
+        keys.observe(1, 501);
+        assert_eq!(keys.watermark(1), 501);
+
+        keys.note_start(1, 400);
+        assert_eq!(
+            keys.base(1),
+            Some(400),
+            "the run opens at the published start"
+        );
+        assert_eq!(keys.watermark(1), 399, "the watermark sits below the hole");
+        let missing = keys.missing(1);
+        assert!(missing.contains(&400), "the keys between are missing");
+        assert!(missing.contains(&499));
+        assert!(
+            !missing.contains(&500),
+            "the key the reader holds is not missing"
+        );
+        assert!(!keys.holds_writer_state(1), "the run is torn");
+    }
+
+    #[test]
+    fn a_snapshot_cut_attests_the_opening() {
+        // A snapshot's cut is a cut the writer attested: the reader holds
+        // the writer's state at the cut, and the keys below it are covered
+        // by the snapshot.
+        //
+        // See RFC-0978 §The requirements, R13 and R23.
+        let mut keys = AppliedKeys::default();
+        keys.install_cut(1, 1000);
+        assert_eq!(keys.base(1), Some(1000));
+        assert!(keys.missing(1).is_empty());
+        assert_eq!(keys.observe(1, 1001), KeyOutcome::Applied);
+        assert_eq!(keys.watermark(1), 1001);
+        assert!(
+            keys.holds_writer_state(1),
+            "the snapshot's cut attests the opening"
+        );
     }
 
     #[test]
@@ -984,14 +1297,22 @@ mod tests {
             7,
             "the reader holds the key it applied, so the watermark is there"
         );
-        assert_eq!(keys.missing(1), vec![8, 9]);
+        assert_eq!(
+            keys.missing(1),
+            vec![1, 2, 3, 4, 5, 6, 8, 9],
+            "the keys below the opening are named, and so is the hole inside it"
+        );
         assert!(!keys.is_contiguous(1), "the hold of the state is torn");
 
         // And the hole closes: the watermark climbs back over the run.
         keys.observe(1, 8);
         keys.observe(1, 9);
         assert_eq!(keys.watermark(1), 10);
-        assert!(keys.missing(1).is_empty());
+        assert_eq!(
+            keys.missing(1),
+            vec![1, 2, 3, 4, 5, 6],
+            "the keys below the opening are still named: the reader does not know that they are retired"
+        );
         assert!(keys.is_contiguous(1));
     }
 
@@ -1187,7 +1508,11 @@ mod tests {
         // And when the hole is filled, the run closes over it.
         assert_eq!(keys.observe(1, 5), KeyOutcome::Applied);
         assert_eq!(keys.watermark(1), 6);
-        assert!(keys.missing(1).is_empty());
+        assert_eq!(
+            keys.missing(1),
+            vec![1, 2, 3, 4],
+            "the keys below the opening are named: the reader does not know that they are retired"
+        );
         assert!(keys.is_contiguous(1));
     }
 

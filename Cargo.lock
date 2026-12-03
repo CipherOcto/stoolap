@@ -2878,7 +2878,7 @@ dependencies = [
 [[package]]
 name = "octo-algo-ed25519"
 version = "0.1.0"
-source = "git+https://github.com/CipherOcto/cipherocto?branch=next#09e425bfa8398c11eee0a058602d05e4dcdceb66"
+source = "git+https://github.com/CipherOcto/cipherocto?branch=next#4e20320f51f7a8b802c12686e109bc07dc1ea6d4"
 dependencies = [
  "ed25519-dalek",
  "octo-ident",
@@ -2888,7 +2888,7 @@ dependencies = [
 [[package]]
 name = "octo-determin"
 version = "0.1.0"
-source = "git+https://github.com/CipherOcto/cipherocto?branch=next#09e425bfa8398c11eee0a058602d05e4dcdceb66"
+source = "git+https://github.com/CipherOcto/cipherocto?branch=next#4e20320f51f7a8b802c12686e109bc07dc1ea6d4"
 dependencies = [
  "blake3",
  "borsh",
@@ -2904,7 +2904,7 @@ dependencies = [
 [[package]]
 name = "octo-ident"
 version = "0.1.0"
-source = "git+https://github.com/CipherOcto/cipherocto?branch=next#09e425bfa8398c11eee0a058602d05e4dcdceb66"
+source = "git+https://github.com/CipherOcto/cipherocto?branch=next#4e20320f51f7a8b802c12686e109bc07dc1ea6d4"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2920,7 +2920,7 @@ dependencies = [
 [[package]]
 name = "octo-protocol"
 version = "0.1.0"
-source = "git+https://github.com/CipherOcto/cipherocto?branch=next#09e425bfa8398c11eee0a058602d05e4dcdceb66"
+source = "git+https://github.com/CipherOcto/cipherocto?branch=next#4e20320f51f7a8b802c12686e109bc07dc1ea6d4"
 dependencies = [
  "async-trait",
  "blake3",
@@ -2941,7 +2941,7 @@ dependencies = [
 [[package]]
 name = "octo-sync"
 version = "0.1.0"
-source = "git+https://github.com/CipherOcto/cipherocto?branch=next#09e425bfa8398c11eee0a058602d05e4dcdceb66"
+source = "git+https://github.com/CipherOcto/cipherocto?branch=next#4e20320f51f7a8b802c12686e109bc07dc1ea6d4"
 dependencies = [
  "async-trait",
  "blake3",

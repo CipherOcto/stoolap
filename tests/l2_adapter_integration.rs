@@ -1137,3 +1137,110 @@ fn l2_t20_a_snapshot_installs_and_the_watermark_is_the_cut() {
     assert!(writer_dir.path().exists());
     assert!(reader_dir.path().exists());
 }
+
+// ── L2-T21: the opening of a writer's run is a cut the writer attested ───
+
+/// A node that holds a writer's entries **publishes** where that writer's
+/// run starts, and a reader that takes the published start opens its run
+/// there.
+///
+/// A reader that opened its run at an entry it merely received does not hold
+/// the writer's state there, and the keys below the opening are named as
+/// missing: the reader does not know that they are the writer's retired
+/// history. The published start is the attestation — the keys below it are
+/// the writer's history, not the reader's holes.
+///
+/// See RFC-0978 §The requirements, R23.
+#[test]
+fn l2_t21_the_writer_publishes_where_its_run_starts() {
+    // The node that holds the writer's entries.
+    let (holder, _holder_dir, _) = make_persistent_engine("the_holder");
+    let holder = Arc::new(holder);
+    {
+        let executor = Executor::new(Arc::clone(&holder));
+        executor
+            .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+            .expect("CREATE");
+    }
+    let (holder_adapter, _, _) = make_adapter_shared(Arc::clone(&holder));
+
+    // The holder relays two entries of writer 7, at keys 500 and 501.
+    holder_adapter
+        .apply_wal_entry(&seal(&replicated_insert(500, "a", 7, 500)))
+        .expect("the first entry must be applied");
+    holder_adapter
+        .apply_wal_entry(&seal(&replicated_insert(501, "b", 7, 501)))
+        .expect("the second entry must be applied");
+
+    // The holder says where that writer's run starts.
+    let served = holder_adapter
+        .read_wal_range(7, 500, 501)
+        .expect("the writer's range must be served");
+    assert_eq!(served.writer_epoch, 7, "the range names the writer");
+    assert_eq!(
+        served.published_start,
+        Some(500),
+        "the holder publishes where the writer's run starts"
+    );
+
+    // A reader that takes the published start opens its run there.
+    let (reader, _reader_dir, _) = make_persistent_engine("the_reader");
+    let reader = Arc::new(reader);
+    {
+        let executor = Executor::new(Arc::clone(&reader));
+        executor
+            .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+            .expect("CREATE");
+    }
+    let (reader_adapter, _, _) = make_adapter_shared(Arc::clone(&reader));
+    reader_adapter
+        .note_writer_start(7, 500)
+        .expect("the published start is taken");
+    reader_adapter
+        .apply_wal_entries(&served.entries)
+        .expect("the entries must apply");
+
+    let held = reader_adapter
+        .held_writer_state(7)
+        .expect("the reader's state is readable")
+        .expect("the reader holds the writer");
+    assert_eq!(held.held_lsn, 501, "the watermark is the writer's key");
+    assert!(
+        held.holds_state,
+        "the opening is attested, so the reader holds the writer's state"
+    );
+    assert!(
+        reader.missing_writer_keys(7).is_empty(),
+        "the keys below the opening are the writer's history, not the reader's holes"
+    );
+
+    // A reader that merely received the entries does not claim the state:
+    // nothing attests the opening it took.
+    let (bare, _bare_dir, _) = make_persistent_engine("the_bare_reader");
+    let bare = Arc::new(bare);
+    {
+        let executor = Executor::new(Arc::clone(&bare));
+        executor
+            .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+            .expect("CREATE");
+    }
+    let (bare_adapter, _, _) = make_adapter_shared(Arc::clone(&bare));
+    bare_adapter
+        .apply_wal_entries(&served.entries)
+        .expect("the entries must apply");
+
+    let bare_held = bare_adapter
+        .held_writer_state(7)
+        .expect("the reader's state is readable")
+        .expect("the reader holds the writer");
+    assert_eq!(bare_held.held_lsn, 501, "the watermark is the writer's key");
+    assert!(
+        !bare_held.holds_state,
+        "the opening was merely received, so the reader does not hold the writer's state"
+    );
+    assert_eq!(
+        bare.missing_writer_keys(7).len(),
+        499,
+        "the keys below the opening are named: the reader does not know that they are retired"
+    );
+}

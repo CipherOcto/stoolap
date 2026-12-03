@@ -534,6 +534,16 @@ impl DatabaseSyncAdapter for StoolapAdapter {
         Ok(ServedRange {
             writer_epoch: epoch,
             entries: entries.iter().map(|entry| self.seal_entry(entry)).collect(),
+            // Where this node's run for that writer starts, as this node can
+            // serve it. A node whose log was truncated cannot serve the keys
+            // below it, and a reader that opened its run at the first key it
+            // received would then claim the writer's whole state at that
+            // key — a state the writer can no longer produce.
+            //
+            // See RFC-0978 §The requirements, R23.
+            published_start: engine.writer_run_start(epoch).map_err(|e| {
+                SyncError::BackendNotReady(format!("writer_run_start failed: {}", e))
+            })?,
         })
     }
 
@@ -694,6 +704,19 @@ impl DatabaseSyncAdapter for StoolapAdapter {
             rows: install.rows,
             cut: install.cut,
         })
+    }
+
+    fn note_writer_start(&self, writer_epoch: WriterEpoch, start: u64) -> Result<(), SyncError> {
+        // The writer published where its run starts, and the reader's run
+        // opens there. The call comes before the run's entries are applied,
+        // so the keys between the opening and the first entry the reader
+        // received are holes the reader must still fill.
+        //
+        // See RFC-0978 §The requirements, R23.
+        self.engine
+            .lock()
+            .note_writer_start(writer_epoch, start)
+            .map_err(|e| SyncError::BackendNotReady(format!("note_writer_start failed: {}", e)))
     }
 
     fn current_lsn(&self) -> Result<Lsn, SyncError> {

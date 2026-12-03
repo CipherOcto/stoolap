@@ -5540,6 +5540,46 @@ impl MVCCEngine {
             .map_err(|e| Error::WalEntryIntegrity(e.to_string()))
     }
 
+    /// Take the **attested opening** of a writer's run.
+    ///
+    /// The writer publishes the point its run starts at — the point its log
+    /// was truncated to — and the reader opens its run there. The call comes
+    /// before the run's entries are applied.
+    ///
+    /// See RFC-0978 §The requirements, R23.
+    pub fn note_writer_start(&self, writer_epoch: u64, start: u64) -> Result<()> {
+        if !self.is_open() {
+            return Err(Error::EngineNotOpen);
+        }
+        self.applied_keys
+            .lock()
+            .unwrap()
+            .note_start(writer_epoch, start);
+        Ok(())
+    }
+
+    /// The point the writer's run for this epoch **starts at**, as this node
+    /// can serve it.
+    ///
+    /// The smallest writer key of this writer that this node still holds. A
+    /// node whose log was truncated cannot serve the keys below it, and a
+    /// reader that opened its run at the first key it received would then
+    /// claim the writer's whole state at that key — a state the writer can
+    /// no longer produce.
+    ///
+    /// `None` means this node holds nothing of that writer: it has no run
+    /// to publish, and a peer that asks it for that writer's entries is told
+    /// that there is nothing to ask for.
+    ///
+    /// See RFC-0978 §The requirements, R23.
+    pub fn writer_run_start(&self, writer_epoch: u64) -> Result<Option<u64>> {
+        let pm = match self.persistence.as_ref() {
+            Some(pm) if pm.is_enabled() => pm,
+            _ => return Ok(None),
+        };
+        pm.writer_run_start(writer_epoch)
+    }
+
     /// The reader's watermark for a writer: the last **contiguous** writer
     /// key it has applied.
     ///
@@ -5563,11 +5603,17 @@ impl MVCCEngine {
     }
 
     /// Whether the reader holds the writer's state at its watermark.
+    ///
+    /// The hold must be unbroken, and the run's opening must be a cut the
+    /// writer attested: a reader that opened its run at an entry it merely
+    /// received does not hold the writer's state there.
+    ///
+    /// See RFC-0978 §The requirements, R10, R17 and R23.
     pub fn holds_writer_state(&self, writer_epoch: u64) -> bool {
         self.applied_keys
             .lock()
             .unwrap()
-            .is_contiguous(writer_epoch)
+            .holds_writer_state(writer_epoch)
     }
 
     /// The reader's statement of what it holds of one writer.
@@ -9765,10 +9811,61 @@ mod tests {
             assert_eq!(keys.watermark(7), 1, "the watermark drops below the hole");
             assert_eq!(
                 keys.missing(7),
-                vec![2],
-                "the refused key is the entry to ask for again"
+                vec![1, 2],
+                "the refused key is the entry to ask for again, and so is the key below the \
+                 opening: the reader does not know that it is retired"
             );
         }
+
+        engine.close_engine().unwrap();
+    }
+
+    /// The opening of a writer's run is a cut the writer **attested**.
+    ///
+    /// The reader opened its run at an entry it merely received, so it does
+    /// not hold the writer's state there, and the keys below the opening are
+    /// named as missing. The writer then publishes where its run starts — the
+    /// very key the reader opened at — and the keys below it are the
+    /// writer's retired history: they are not the reader's holes, and the
+    /// reader may say that it holds the writer's state.
+    ///
+    /// See RFC-0978 §The requirements, R10, R17 and R23.
+    #[test]
+    fn a_published_start_attests_the_run() {
+        let engine = engine_with_users();
+
+        // The run opens at an entry the reader merely received.
+        let first = keyed_insert_entry(7, 500, 500);
+        apply_sealed(&engine, &first).expect("the first entry must be applied");
+        assert!(
+            !engine.holds_writer_state(7),
+            "the opening is not attested, so the reader does not hold the writer's state"
+        );
+        assert_eq!(
+            engine.missing_writer_keys(7).len(),
+            499,
+            "the keys below the opening are named: the reader does not know that they are retired"
+        );
+
+        // The writer publishes where its run starts.
+        engine
+            .note_writer_start(7, 500)
+            .expect("the published start is taken");
+
+        assert_eq!(
+            engine.missing_writer_keys(7),
+            Vec::<u64>::new(),
+            "the keys below the opening are the writer's history, not the reader's holes"
+        );
+        assert_eq!(
+            engine.applied_writer_key(7),
+            500,
+            "the watermark does not move"
+        );
+        assert!(
+            engine.holds_writer_state(7),
+            "the opening is attested, and the run is unbroken"
+        );
 
         engine.close_engine().unwrap();
     }

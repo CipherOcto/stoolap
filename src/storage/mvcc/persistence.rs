@@ -625,6 +625,22 @@ impl PersistenceManager {
         wal.read_entries_with_gaps(from_lsn, to_lsn)
     }
 
+    /// The point the writer's run for this epoch **starts at**, as this node
+    /// can serve it.
+    ///
+    /// The smallest writer key of this writer that this node still holds.
+    /// The log files are in the writer's order, so the scan stops at the
+    /// first entry of the writer.
+    ///
+    /// See RFC-0978 §The requirements, R23.
+    pub fn writer_run_start(&self, writer_epoch: u64) -> Result<Option<u64>> {
+        if !self.is_enabled() {
+            return Ok(None);
+        }
+        let wal = self.wal.as_ref().ok_or(Error::WalNotInitialized)?;
+        wal.writer_run_start(writer_epoch)
+    }
+
     /// Read the entries of **one writer**, in that writer's number space.
     ///
     /// See RFC-0978 §The requirements, R14.

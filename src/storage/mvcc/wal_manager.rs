@@ -2331,6 +2331,61 @@ impl WALManager {
         Ok((served, gaps))
     }
 
+    /// The point the writer's run for this epoch **starts at**, as this node
+    /// can serve it.
+    ///
+    /// The smallest writer key of this writer that this node still holds.
+    /// The log files are in the writer's order, so the scan stops at the
+    /// first entry of the writer.
+    ///
+    /// `None` means this node holds nothing of that writer.
+    ///
+    /// See RFC-0978 §The requirements, R23.
+    pub fn writer_run_start(&self, writer_epoch: u64) -> Result<Option<u64>> {
+        self.flush()?;
+
+        for wal_path in self.log_files() {
+            let mut file = match File::open(&wal_path) {
+                Ok(file) => file,
+                Err(_) => continue,
+            };
+            loop {
+                let mut header_buf = [0u8; WAL_HEADER_SIZE as usize];
+                match file.read_exact(&mut header_buf) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    Err(_) => break,
+                };
+                let magic = u32::from_le_bytes(header_buf[0..4].try_into().unwrap());
+                if magic != WAL_ENTRY_MAGIC || header_buf[4] != WAL_FORMAT_VERSION {
+                    break;
+                }
+                let entry_size =
+                    u32::from_le_bytes(header_buf[24..28].try_into().unwrap()) as usize;
+                if entry_size > 64 * 1024 * 1024 {
+                    break;
+                }
+                let mut data = vec![0u8; entry_size + 4];
+                if file.read_exact(&mut data).is_err() {
+                    break;
+                }
+                let entry = match WALEntry::decode(&header_buf[..], &data) {
+                    Ok(entry) => entry,
+                    // The entry cannot be read. It belongs to no writer this
+                    // node can name, so it is not this writer's start.
+                    Err(_) => continue,
+                };
+                if entry.writer_epoch == writer_epoch && entry.writer_lsn > 0 {
+                    // The first entry of this writer in the log is the
+                    // smallest writer key this node can serve: the log
+                    // files are in the writer's order.
+                    return Ok(Some(entry.writer_lsn));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// The log files, oldest first.
     fn log_files(&self) -> Vec<PathBuf> {
         let mut wal_files: Vec<PathBuf> = Vec::new();
