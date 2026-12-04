@@ -2696,41 +2696,6 @@ impl MVCCEngine {
         if entry.writer_lsn == 0 {
             return Ok(());
         }
-        // The peer that **established** this writer, and the check that the
-        // peer is that one.
-        //
-        // One writer has one number space, and the epoch that names it
-        // arrives from a peer. A peer that learned the epoch must not be able
-        // to install its own entries as that writer's facts: the reader's
-        // state would then depend on which peer spoke first.
-        //
-        // The exception is a **relay**: an entry that carries the same
-        // content as one already applied for that epoch is the same writer's
-        // entry travelling onward, and a faithful relay is not a forgery.
-        //
-        // See RFC-0978 §The requirements, R19 and R24.
-        if let Some(peer) = peer {
-            let keys = self.applied_keys.lock().unwrap();
-            if let Some(owner) = keys.owner(entry.writer_epoch) {
-                if owner != *peer
-                    && !keys.same_content(entry.writer_epoch, entry.writer_lsn, digest)
-                {
-                    drop(keys);
-                    tracing::error!(
-                        writer_epoch = entry.writer_epoch,
-                        writer_lsn = entry.writer_lsn,
-                        table = %entry.table_name,
-                        "the peer did not establish this writer, and the entry is not a relay of \
-                         one the reader already holds; it is refused"
-                    );
-                    return Err(Error::WalEntryFromAnotherPeer {
-                        table: entry.table_name.clone(),
-                        writer_epoch: entry.writer_epoch,
-                        writer_lsn: entry.writer_lsn,
-                    });
-                }
-            }
-        }
         let claimed = {
             let mut keys = self.applied_keys.lock().unwrap();
             // The reader's state for a writer is bounded, and the check is
@@ -2780,6 +2745,47 @@ impl MVCCEngine {
                     writer_epoch: entry.writer_epoch,
                     writer_lsn: entry.writer_lsn,
                 });
+            }
+            // The peer that **established** this writer, and the check that
+            // the peer is that one.
+            //
+            // One writer has one number space, and the epoch that names it
+            // arrives from a peer. A peer that learned the epoch must not be
+            // able to install its own entries as that writer's facts: the
+            // reader's state would then depend on which peer spoke first.
+            //
+            // The exception is a **relay**: an entry that carries the same
+            // content as one already applied for that epoch is the same
+            // writer's entry travelling onward, and a faithful relay is not a
+            // forgery.
+            //
+            // The check comes **after** the retention floor's, because the
+            // floor's check is about the position: below the floor the
+            // reader holds no identity to compare the content with, so it
+            // cannot tell a relay from a forgery, and the honest verdict is
+            // that the entry cannot be verified.
+            //
+            // See RFC-0978 §The requirements, R19, R24 and R26.
+            if let Some(peer) = peer {
+                if let Some(owner) = keys.owner(entry.writer_epoch) {
+                    if owner != *peer
+                        && !keys.same_content(entry.writer_epoch, entry.writer_lsn, digest)
+                    {
+                        drop(keys);
+                        tracing::error!(
+                            writer_epoch = entry.writer_epoch,
+                            writer_lsn = entry.writer_lsn,
+                            table = %entry.table_name,
+                            "the peer did not establish this writer, and the entry is not a \
+                             relay of one the reader already holds; it is refused"
+                        );
+                        return Err(Error::WalEntryFromAnotherPeer {
+                            table: entry.table_name.clone(),
+                            writer_epoch: entry.writer_epoch,
+                            writer_lsn: entry.writer_lsn,
+                        });
+                    }
+                }
             }
             keys.claim_entry(entry.writer_epoch, entry.writer_lsn, *digest)
         };
