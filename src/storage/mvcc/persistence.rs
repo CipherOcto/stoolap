@@ -736,9 +736,13 @@ impl PersistenceManager {
             return Vec::new();
         };
         let mut starts: Vec<(u64, u64)> = Vec::new();
-        for record in bytes.chunks_exact(16) {
-            let epoch = u64::from_le_bytes(record[..8].try_into().unwrap());
-            let start = u64::from_le_bytes(record[8..].try_into().unwrap());
+        // The file holds fixed-size records, and it is read a record at a
+        // time: a truncated tail is a crash mid-write, and it is ignored.
+        let mut offset = 0;
+        while offset + 16 <= bytes.len() {
+            let epoch = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+            let start = u64::from_le_bytes(bytes[offset + 8..offset + 16].try_into().unwrap());
+            offset += 16;
             if epoch == 0 || start == 0 {
                 continue;
             }
