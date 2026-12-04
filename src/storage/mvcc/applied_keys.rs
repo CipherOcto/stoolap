@@ -56,18 +56,6 @@ use std::collections::{BTreeMap, BTreeSet};
 /// See RFC-0978 §The requirements, R10 and R21.
 const MAX_NAMED_HOLES: u64 = 4096;
 
-/// How many applied entry digests the reader keeps per writer epoch.
-///
-/// The window is bounded on purpose. The reader remembers the entries it
-/// applied **recently**, and a divergent entry that arrives long after the
-/// window has moved on is not a divergence the reader can still see: it is
-/// reported by the ordering rule instead. An unbounded window would grow the
-/// reader's memory with every entry it ever applied, which is a cost no
-/// database pays for a check it makes on the entries that are still arriving.
-///
-/// See RFC-0978 §The requirements, R20.
-pub const APPLIED_ENTRY_DIGEST_WINDOW: usize = 64;
-
 /// The most **writers** a reader tracks at once.
 ///
 /// The writer epoch arrives from a peer, so a peer that names a new epoch
@@ -176,10 +164,28 @@ pub struct AppliedKeys {
     /// true. The digest is what tells the two apart — the same entry sent
     /// twice has the same digest, and two different entries do not.
     ///
-    /// The window is bounded: see [`APPLIED_ENTRY_DIGEST_WINDOW`].
+    /// The identity is kept for as long as the reader may receive an entry
+    /// for that position, and the **retention floor** says where that ends:
+    /// below the floor the writer will not serve the position again, so the
+    /// identity is released.
     ///
-    /// See RFC-0978 §The requirements, R20.
+    /// See RFC-0978 §The requirements, R20 and R26.
     entries: BTreeMap<u64, BTreeMap<u64, [u8; 32]>>,
+    /// The **retention floor** of each writer epoch: the lowest position the
+    /// writer may still serve.
+    ///
+    /// The floor is the point the writer's log was truncated to — the point
+    /// the writer **published** for its run — and the cut of a snapshot the
+    /// reader installed. A log is truncated and never un-truncated, so the
+    /// floor only rises.
+    ///
+    /// Below the floor the writer will not serve the position again, so the
+    /// reader need not keep the identity of what it applied there, and an
+    /// entry for such a position cannot be checked against anything: it is
+    /// **unverifiable**, and it is refused rather than applied.
+    ///
+    /// See RFC-0978 §The requirements, R26.
+    floor: BTreeMap<u64, u64>,
 }
 
 impl AppliedKeys {
@@ -224,6 +230,13 @@ impl AppliedKeys {
                 return;
             }
         }
+        // The published start is the writer's **floor**: the point its log
+        // was truncated to, and the lowest position it may still serve. The
+        // reader keeps the highest start it has been told, because a log is
+        // truncated and never un-truncated.
+        //
+        // See RFC-0978 §The requirements, R26.
+        self.note_floor(epoch, start);
         // The attested opening is the **lower** of the ones the writer has
         // given: a writer that published two starts has a run that begins
         // at the earlier of them, and the reader must not claim more than
@@ -619,6 +632,13 @@ impl AppliedKeys {
             None => cut,
         };
         self.attested.insert(epoch, attested);
+        // The cut is also the reader's **retention floor**: the snapshot
+        // carries everything up to it, and the reader's own log is truncated
+        // there, so the identities of the positions below it are gone and an
+        // entry for one of them cannot be checked against anything.
+        //
+        // See RFC-0978 §The requirements, R13 and R26.
+        self.note_floor(epoch, cut);
     }
 
     /// The key the applied run opens at for a writer.
@@ -995,20 +1015,151 @@ impl AppliedKeys {
 
     /// Record the entry applied at this writer position.
     ///
-    /// The window is trimmed to the most recent keys, so the memory the
-    /// reader spends on this is bounded no matter how many entries it
-    /// applies.
+    /// The identity is kept for as long as the reader may receive an entry
+    /// for that position, and the **retention floor** says where that ends.
+    /// The floor rises when the writer truncates its log or when the reader
+    /// installs a snapshot, and the identities below it are released: the
+    /// writer will not serve those positions again, so the reader does not
+    /// need to know what it applied there.
     ///
-    /// See RFC-0978 §The requirements, R20.
+    /// The memory the reader spends on this is therefore bounded by the
+    /// writer's **live** run — the run the writer may still serve — and not
+    /// by the whole of its history. A reader that kept every identity for
+    /// ever would grow with every entry it ever applied, which is a cost no
+    /// database pays for a check it makes on the entries that are still
+    /// arriving.
+    ///
+    /// See RFC-0978 §The requirements, R20 and R26.
     pub fn record_entry(&mut self, epoch: u64, lsn: u64, digest: [u8; 32]) {
+        let floor = self.floor.get(&epoch).copied().unwrap_or(0);
         let at = self.entries.entry(epoch).or_default();
         at.insert(lsn, digest);
-        while at.len() > APPLIED_ENTRY_DIGEST_WINDOW {
-            let Some(oldest) = at.keys().next().copied() else {
-                break;
-            };
-            at.remove(&oldest);
+        if floor > 0 {
+            // The identities below the floor are released.
+            at.retain(|held, _| *held >= floor);
         }
+    }
+
+    /// Raise the **retention floor** of a writer epoch.
+    ///
+    /// The floor is the lowest position the writer may still serve, and it
+    /// only rises: a log is truncated and never un-truncated, and a
+    /// snapshot's cut only moves forward.
+    ///
+    /// Raising it releases the identities below it. Those positions will not
+    /// be served again, so the reader need not keep what it applied there,
+    /// and an entry that arrives for one of them cannot be checked against
+    /// anything — it is **unverifiable**.
+    ///
+    /// See RFC-0978 §The requirements, R26.
+    pub fn note_floor(&mut self, epoch: u64, floor: u64) {
+        if floor == 0 {
+            return;
+        }
+        self.track_writer(epoch);
+        let current = self.floor.get(&epoch).copied().unwrap_or(0);
+        if floor <= current {
+            return;
+        }
+        self.floor.insert(epoch, floor);
+        if let Some(at) = self.entries.get_mut(&epoch) {
+            at.retain(|held, _| *held >= floor);
+        }
+    }
+
+    /// The **retention floor** of a writer epoch: the lowest position the
+    /// writer may still serve.
+    ///
+    /// `None` means the reader has not been told where the writer's run
+    /// begins, and holds nothing it may not yet release.
+    ///
+    /// See RFC-0978 §The requirements, R26.
+    pub fn floor(&self, epoch: u64) -> Option<u64> {
+        self.floor.get(&epoch).copied()
+    }
+
+    /// Whether the reader **applied** a position.
+    ///
+    /// A position the reader applied has an identity — the digest that
+    /// tells a replay from an equivocation — until the reader releases it,
+    /// which it does below the **retention floor**. A position the reader
+    /// never applied has no identity to release: it is a hole, and the peer
+    /// is asked for it again.
+    ///
+    /// The two are told apart here, because the reader must not refuse a
+    /// hole it is asking about: the peer answered the question, and
+    /// refusing the answer would hold the run open over a hole that can
+    /// never be filled.
+    ///
+    /// See RFC-0978 §The requirements, R10, R20 and R26.
+    pub fn applied_position(&self, epoch: u64, lsn: u64) -> bool {
+        let Some(base) = self.base.get(&epoch).copied() else {
+            return false;
+        };
+        // Below the run's opening the reader applied nothing: those
+        // positions are the writer's retired history, or holes the reader
+        // named before it knew where the run began.
+        if lsn < base {
+            return false;
+        }
+        // Above the highest position the reader applied there is nothing
+        // either.
+        if lsn > self.highest.get(&epoch).copied().unwrap_or(0) {
+            return false;
+        }
+        // And a hole is a position the reader does not hold.
+        !self.holds_hole(epoch, lsn)
+    }
+
+    /// Whether a position is **below** the epoch's retention floor.
+    ///
+    /// A position below the floor will not be served again, and the reader
+    /// has released the identity of what it applied there.
+    ///
+    /// See RFC-0978 §The requirements, R26.
+    pub fn is_below_floor(&self, epoch: u64, lsn: u64) -> bool {
+        matches!(self.floor.get(&epoch).copied(), Some(floor) if lsn < floor)
+    }
+
+    /// Whether the reader still holds the **identity** of an applied
+    /// position.
+    ///
+    /// The identity is what tells a replay from an equivocation, and it is
+    /// kept for as long as the reader may receive an entry for that
+    /// position.
+    ///
+    /// See RFC-0978 §The requirements, R20 and R26.
+    pub fn identity_retained(&self, epoch: u64, lsn: u64) -> bool {
+        self.entries
+            .get(&epoch)
+            .is_some_and(|at| at.contains_key(&lsn))
+    }
+
+    /// Whether a delete at this position can **never** be applied.
+    ///
+    /// The delete names a row the reader does not hold. The reader may never
+    /// hold it when the writer's run begins above it: the opening the
+    /// reader holds is a cut the writer **attested** — a snapshot's cut, or
+    /// the point the writer published for that epoch — and the run the
+    /// reader holds is the writer's whole run from that opening.
+    ///
+    /// The run below the delete must also be whole in the reader's hands:
+    /// the reader has applied every position from the opening to the one
+    /// before this delete, so the writer's run created no row the reader
+    /// does not hold.
+    ///
+    /// See RFC-0978 §The requirements, R23 and R27.
+    pub fn delete_is_inapplicable(&self, epoch: u64, lsn: u64) -> bool {
+        if lsn == 0 {
+            return false;
+        }
+        // The opening must be attested: without it the reader cannot tell
+        // that the writer's log does not go back that far.
+        if !self.opening_is_attested(epoch) {
+            return false;
+        }
+        // And the run below the delete must be whole in the reader's hands.
+        self.watermark(epoch).saturating_add(1) >= lsn
     }
 
     /// The writers this reader holds something of, and what it holds of
@@ -1376,16 +1527,95 @@ mod tests {
     }
 
     #[test]
-    fn the_digest_window_is_bounded_and_keeps_the_newest() {
+    fn the_identity_of_an_applied_position_is_kept_as_long_as_it_may_be_served() {
         let mut keys = AppliedKeys::default();
-        for lsn in 1..=(APPLIED_ENTRY_DIGEST_WINDOW as u64 + 10) {
+        for lsn in 1..=10 {
             keys.record_entry(1, lsn, [lsn as u8; 32]);
         }
-        // The window moved on: the oldest positions are forgotten.
-        assert!(!keys.equivocated(1, 1, &[9u8; 32]));
-        // The newest ones are still remembered.
-        let newest = APPLIED_ENTRY_DIGEST_WINDOW as u64 + 10;
-        assert!(keys.equivocated(1, newest, &[9u8; 32]));
+        // Nothing has been released: the writer may still serve every one of
+        // these positions, so the reader must be able to tell a replay from
+        // an equivocation at each of them.
+        for lsn in 1..=10 {
+            assert!(
+                keys.identity_retained(1, lsn),
+                "the identity of position {lsn} is retained"
+            );
+            assert!(
+                keys.equivocated(1, lsn, &[255u8; 32]),
+                "a different entry at position {lsn} is an equivocation"
+            );
+        }
+    }
+
+    #[test]
+    fn the_identity_below_the_floor_is_released() {
+        let mut keys = AppliedKeys::default();
+        for lsn in 1..=10 {
+            keys.record_entry(1, lsn, [lsn as u8; 32]);
+        }
+
+        // The writer truncated its log and published where its run starts.
+        keys.note_start(1, 6);
+
+        assert_eq!(keys.floor(1), Some(6), "the floor is the published start");
+        assert!(keys.is_below_floor(1, 5), "position 5 is below the floor");
+        assert!(!keys.is_below_floor(1, 6), "position 6 is at the floor");
+        for lsn in 1..=5 {
+            assert!(
+                !keys.identity_retained(1, lsn),
+                "the identity of position {lsn} is released: the writer will not serve it again"
+            );
+        }
+        assert!(
+            keys.identity_retained(1, 6),
+            "the identity at the floor is kept: the writer may still serve it"
+        );
+        assert!(
+            !keys.equivocated(1, 5, &[9u8; 32]),
+            "an entry below the floor is not an equivocation: the reader holds nothing to compare it with"
+        );
+    }
+
+    #[test]
+    fn the_floor_only_rises() {
+        let mut keys = AppliedKeys::default();
+        keys.note_start(1, 100);
+        assert_eq!(keys.floor(1), Some(100));
+
+        // A log is truncated and never un-truncated, so a start below the
+        // floor does not lower it.
+        keys.note_start(1, 50);
+        assert_eq!(
+            keys.floor(1),
+            Some(100),
+            "the floor does not move down: the writer's log is not un-truncated"
+        );
+
+        keys.note_start(1, 200);
+        assert_eq!(keys.floor(1), Some(200), "the floor rises with the log");
+    }
+
+    #[test]
+    fn a_snapshot_cut_is_a_floor_too() {
+        let mut keys = AppliedKeys::default();
+        for lsn in 1..=10 {
+            keys.record_entry(1, lsn, [lsn as u8; 32]);
+        }
+        keys.install_cut(1, 8);
+
+        assert_eq!(
+            keys.floor(1),
+            Some(8),
+            "the snapshot's cut is a floor: the reader's log is truncated there"
+        );
+        assert!(
+            !keys.identity_retained(1, 7),
+            "the identity below the cut is released"
+        );
+        assert!(
+            keys.identity_retained(1, 8),
+            "the identity at the cut is kept"
+        );
     }
 
     #[test]

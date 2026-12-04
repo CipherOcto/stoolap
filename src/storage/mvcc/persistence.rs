@@ -728,6 +728,43 @@ impl PersistenceManager {
     ///
     /// See RFC-0978 §The requirements, R23 and R27.
     pub fn writer_starts(&self) -> Vec<(u64, u64)> {
+        let mut starts: Vec<(u64, u64)> = Vec::new();
+        for (epoch, start) in self.writer_start_records() {
+            match starts.iter_mut().find(|(held, _)| *held == epoch) {
+                Some((_, held_start)) => *held_start = (*held_start).min(start),
+                None => starts.push((epoch, start)),
+            }
+        }
+        starts
+    }
+
+    /// The **floors** the writers published for their runs: the lowest
+    /// position each writer may still serve.
+    ///
+    /// A writer's log is truncated and never un-truncated, so the **highest**
+    /// start it published is its current floor. The reader keeps the
+    /// identity of every position it applied for as long as the writer may
+    /// serve that position, and the floor is where that ends: below it the
+    /// writer will not serve the position again, and an entry that arrives
+    /// there cannot be verified.
+    ///
+    /// See RFC-0978 §The requirements, R26.
+    pub fn writer_floors(&self) -> Vec<(u64, u64)> {
+        let mut floors: Vec<(u64, u64)> = Vec::new();
+        for (epoch, start) in self.writer_start_records() {
+            match floors.iter_mut().find(|(held, _)| *held == epoch) {
+                Some((_, held_floor)) => *held_floor = (*held_floor).max(start),
+                None => floors.push((epoch, start)),
+            }
+        }
+        floors
+    }
+
+    /// The published starts, as they were written down.
+    ///
+    /// The file holds fixed-size records, and it is read a record at a
+    /// time: a truncated tail is a crash mid-write, and it is ignored.
+    fn writer_start_records(&self) -> Vec<(u64, u64)> {
         if !self.is_enabled() {
             return Vec::new();
         }
@@ -735,9 +772,7 @@ impl PersistenceManager {
         let Ok(bytes) = fs::read(&path) else {
             return Vec::new();
         };
-        let mut starts: Vec<(u64, u64)> = Vec::new();
-        // The file holds fixed-size records, and it is read a record at a
-        // time: a truncated tail is a crash mid-write, and it is ignored.
+        let mut records: Vec<(u64, u64)> = Vec::new();
         let mut offset = 0;
         while offset + 16 <= bytes.len() {
             let epoch = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
@@ -746,12 +781,9 @@ impl PersistenceManager {
             if epoch == 0 || start == 0 {
                 continue;
             }
-            match starts.iter_mut().find(|(held, _)| *held == epoch) {
-                Some((_, held_start)) => *held_start = (*held_start).min(start),
-                None => starts.push((epoch, start)),
-            }
+            records.push((epoch, start));
         }
-        starts
+        records
     }
 
     /// Get the persistence path

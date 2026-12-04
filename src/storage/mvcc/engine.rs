@@ -671,6 +671,21 @@ impl MVCCEngine {
                         .note_start(writer_epoch, start);
                 }
 
+                // The writers' **floors** are read back too: the lowest
+                // position each writer may still serve. The reader keeps
+                // the identity of every position it applied for as long as
+                // the writer may serve that position, and a restart that
+                // forgot the floor would keep identities it has no use for
+                // and accept an entry it cannot verify.
+                //
+                // See RFC-0978 §The requirements, R26.
+                for (writer_epoch, floor) in pm.writer_floors() {
+                    self.applied_keys
+                        .lock()
+                        .unwrap()
+                        .note_floor(writer_epoch, floor);
+                }
+
                 // Try to load from snapshots first (for faster recovery)
                 let snapshot_lsn = self.load_snapshots()?;
 
@@ -2517,9 +2532,38 @@ impl MVCCEngine {
         // See RFC-0978 §The requirements, R3, R10 and R14.
         if mode == ApplyMode::Recovery && applied {
             self.observe_writer_key(entry.writer_epoch, entry.writer_lsn);
+            // The **identity** of the position is recorded too, and it is
+            // recorded from the reader's **own log**: the log is where the
+            // reader's state is persisted, so a restart rebuilds the
+            // identities from it rather than from a side file that could
+            // disagree with the log.
+            //
+            // The identity is what tells a replay from an equivocation, and
+            // a reader that forgot it would accept a second entry at a
+            // position it had already applied — the reader's state would
+            // then depend on which of the two arrived last.
+            //
+            // See RFC-0978 §The requirements, R14, R20 and R26.
+            self.record_writer_identity(&entry);
         }
 
         Ok(())
+    }
+
+    /// Record the **identity** of the entry applied at a writer position.
+    ///
+    /// The identity is the digest of the entry's own content, and it is
+    /// kept for as long as the reader may receive an entry for that
+    /// position.
+    ///
+    /// See RFC-0978 §The requirements, R20 and R26.
+    fn record_writer_identity(&self, entry: &crate::storage::mvcc::wal_manager::WALEntry) {
+        if entry.writer_lsn == 0 {
+            return;
+        }
+        let digest = crate::storage::mvcc::wal_manager::entry_content_identity(entry);
+        let mut keys = self.applied_keys.lock().unwrap();
+        keys.record_entry(entry.writer_epoch, entry.writer_lsn, digest);
     }
 
     /// Name a writer position the reader **could not apply**, so that the
@@ -2553,17 +2597,10 @@ impl MVCCEngine {
     ///
     /// See RFC-0978 §The requirements, R23 and R27.
     fn delete_is_inapplicable(&self, epoch: u64, lsn: u64) -> bool {
-        if lsn == 0 {
-            return false;
-        }
-        let keys = self.applied_keys.lock().unwrap();
-        // The opening must be attested: without it the reader cannot tell
-        // that the writer's log does not go back that far.
-        if !keys.opening_is_attested(epoch) {
-            return false;
-        }
-        // And the run below the delete must be whole in the reader's hands.
-        keys.watermark(epoch).saturating_add(1) >= lsn
+        self.applied_keys
+            .lock()
+            .unwrap()
+            .delete_is_inapplicable(epoch, lsn)
     }
 
     /// Record the writer key the reader has just applied.
@@ -2665,6 +2702,36 @@ impl MVCCEngine {
                 });
             }
             keys.track_writer(entry.writer_epoch);
+            // The identity of an applied position is kept for as long as
+            // the reader may receive an entry for that position, and the
+            // **retention floor** says where that ends. Below the floor the
+            // writer will not serve the position again and the reader has
+            // released the identity, so an entry that arrives there cannot
+            // be told apart from an equivocation: it is **unverifiable**,
+            // and it is refused rather than applied.
+            //
+            // Only a position the reader **applied** is refused this way.
+            // A position it never applied is a hole it is asking about,
+            // and refusing the peer's answer would hold the run open over
+            // a hole that can never be filled.
+            //
+            // A delete that can **never** be applied has a cause of its
+            // own, and it is more specific than this one: the position is
+            // consumed and recorded, and the peer stops sending it.
+            //
+            // See RFC-0978 §The requirements, R26 and R27.
+            if keys.is_below_floor(entry.writer_epoch, entry.writer_lsn)
+                && keys.applied_position(entry.writer_epoch, entry.writer_lsn)
+                && !(entry.operation == crate::storage::mvcc::wal_manager::WALOperationType::Delete
+                    && keys.delete_is_inapplicable(entry.writer_epoch, entry.writer_lsn))
+            {
+                drop(keys);
+                return Err(Error::WalEntryUnverifiable {
+                    table: entry.table_name.clone(),
+                    writer_epoch: entry.writer_epoch,
+                    writer_lsn: entry.writer_lsn,
+                });
+            }
             keys.claim_entry(entry.writer_epoch, entry.writer_lsn, *digest)
         };
         if !claimed {
@@ -10130,6 +10197,109 @@ mod tests {
         assert!(
             engine.inapplicable_writer_positions(7).is_empty(),
             "the position is not permanently inapplicable"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// An entry at a position below the reader's **retention floor** cannot
+    /// be verified, and it is refused.
+    ///
+    /// The reader keeps the identity of every position it applied for as
+    /// long as the writer may serve that position. The writer's log is
+    /// truncated and it publishes where its run starts, and below that
+    /// point it will not serve the position again — so the reader releases
+    /// the identity, and an entry that arrives there cannot be told apart
+    /// from an equivocation against an entry the reader no longer holds.
+    ///
+    /// The reader refuses it rather than applying it: an entry it cannot
+    /// verify is an entry it cannot honestly hold.
+    ///
+    /// See RFC-0978 §The requirements, R9 and R26.
+    #[test]
+    fn an_entry_below_the_floor_cannot_be_verified() {
+        let engine = engine_with_users();
+
+        // The writer published where its run starts, and the reader opened
+        // its run there.
+        engine
+            .note_writer_start(7, 500)
+            .expect("the published start is taken");
+        let first = keyed_insert_entry(7, 500, 500);
+        apply_sealed(&engine, &first).expect("the first entry must be applied");
+
+        // The writer truncated its log, and published the new floor.
+        engine
+            .note_writer_start(7, 600)
+            .expect("the new floor is taken");
+
+        // The entry for the retired position arrives. The reader holds no
+        // identity for it any more, so it cannot be checked against
+        // anything.
+        let stale = keyed_insert_entry(7, 500, 500);
+        let refused = apply_sealed(&engine, &stale).expect_err("the entry must be refused");
+        assert!(
+            matches!(
+                refused,
+                ApplyWalEntryError::Apply(Error::WalEntryUnverifiable { .. })
+            ),
+            "the refusal has a cause of its own: {refused:?}"
+        );
+
+        // The entry was not applied: the reader's state is what it was.
+        assert_eq!(
+            engine.applied_writer_key(7),
+            500,
+            "the watermark did not move over a refused entry"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// An entry at a position the reader still holds an identity for is
+    /// checked, and a different one is an equivocation.
+    ///
+    /// The retention floor releases the identities **below** it. Above it
+    /// the identity is kept, and the check is the ordinary one: the same
+    /// entry is a replay, and a different one is an equivocation.
+    ///
+    /// See RFC-0978 §The requirements, R20 and R26.
+    #[test]
+    fn an_entry_above_the_floor_is_still_checked() {
+        let engine = engine_with_users();
+
+        engine
+            .note_writer_start(7, 500)
+            .expect("the published start is taken");
+        let first = keyed_insert_entry(7, 500, 500);
+        apply_sealed(&engine, &first).expect("the first entry must be applied");
+        let second = keyed_insert_entry(7, 501, 501);
+        apply_sealed(&engine, &second).expect("the second entry must be applied");
+
+        // The writer truncated its log, but the position the reader holds
+        // is still at or above the floor.
+        engine
+            .note_writer_start(7, 501)
+            .expect("the new floor is taken");
+
+        // The same entry again is a replay, and it is not applied twice.
+        let replay = keyed_insert_entry(7, 501, 501);
+        apply_sealed(&engine, &replay).expect("the replay is a no-op");
+
+        // A different entry at the same position is an equivocation, and it
+        // is refused with its own cause.
+        let other = {
+            let mut entry = keyed_insert_entry(7, 501, 501);
+            entry.data = vec![9u8; 4];
+            entry
+        };
+        let refused = apply_sealed(&engine, &other).expect_err("the entry must be refused");
+        assert!(
+            matches!(
+                refused,
+                ApplyWalEntryError::Apply(Error::WalEntryEquivocation { .. })
+            ),
+            "the refusal has a cause of its own: {refused:?}"
         );
 
         engine.close_engine().unwrap();

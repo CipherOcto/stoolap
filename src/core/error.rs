@@ -285,6 +285,35 @@ pub enum Error {
     #[error("replicated entry for table '{table}' can never be applied: {detail}")]
     WalEntryInapplicable { table: String, detail: String },
 
+    /// The entry sits at a position whose **identity** the reader no longer
+    /// holds.
+    ///
+    /// The reader keeps the identity of every position it applied for as long
+    /// as the writer may serve that position, and the identity is what tells
+    /// a **replay** from an **equivocation**. Below the reader's retention
+    /// floor the writer will not serve the position again, so the reader
+    /// released the identity — and an entry that arrives there cannot be
+    /// checked against anything.
+    ///
+    /// The reader refuses the entry rather than applying it: an entry it
+    /// cannot verify is an entry it cannot honestly hold.
+    ///
+    /// This cause is **distinguishable** from every other refusal: an entry
+    /// that is missing may arrive later and is asked for again, an entry that
+    /// can never be applied is not, and an entry that cannot be verified is
+    /// not one the reader will ever hold.
+    ///
+    /// See RFC-0978 §The requirements, R9 and R26.
+    #[error(
+        "replicated entry for table '{table}' at writer position {writer_lsn} cannot be verified: \
+         the reader no longer holds the identity of that position"
+    )]
+    WalEntryUnverifiable {
+        table: String,
+        writer_epoch: u64,
+        writer_lsn: u64,
+    },
+
     /// The entry's ordering key is at or below the reader's watermark.
     #[error(
         "replicated entry ordering key {actual} is not above the applied watermark {expected}"

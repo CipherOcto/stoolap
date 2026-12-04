@@ -1362,3 +1362,128 @@ fn l2_t22_a_delete_that_can_never_be_applied_does_not_hold_the_run_open() {
         "the reader does not claim a hole it can never fill"
     );
 }
+
+// ── L2-T23: the entry whose identity is no longer retained ───────────────
+
+/// An entry at a position below the reader's **retention floor** cannot be
+/// verified, and it is refused with a cause of its own.
+///
+/// The reader keeps the identity of every position it applied for, for as
+/// long as the writer may serve that position. The writer's log is
+/// truncated and it publishes where its run starts; below that point it
+/// will not serve the position again, so the reader releases the identity.
+/// An entry that arrives there cannot be checked against anything, and the
+/// reader refuses it rather than applying an entry it cannot verify.
+///
+/// The cause is a cause of its own: an entry that is missing may arrive
+/// later and is asked for again, an entry that can never be applied is
+/// not, and an entry that cannot be verified is not one the reader will
+/// ever hold.
+///
+/// See RFC-0978 §The requirements, R9 and R26.
+#[test]
+fn l2_t23_an_entry_below_the_floor_cannot_be_verified() {
+    let (engine, _dir, _) = make_persistent_engine("the_reader");
+    let engine = Arc::new(engine);
+    {
+        let executor = Executor::new(Arc::clone(&engine));
+        executor
+            .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+            .expect("CREATE");
+    }
+    let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+
+    // The writer published where its run starts, and the reader took it.
+    adapter
+        .note_writer_start(7, 500)
+        .expect("the published start is taken");
+    adapter
+        .apply_wal_entry(&seal(&replicated_insert(500, "a", 7, 500)))
+        .expect("the peer's entry applies");
+
+    // The writer truncated its log, and published where its run starts now.
+    adapter
+        .note_writer_start(7, 600)
+        .expect("the new floor is taken");
+
+    // The entry for the retired position arrives.
+    let refused = adapter
+        .apply_wal_entry(&seal(&replicated_insert(500, "a", 7, 500)))
+        .expect_err("the entry must be refused");
+    assert!(
+        refused.to_string().contains("cannot be verified"),
+        "the refusal has a cause of its own: {refused}"
+    );
+
+    // The reader's state is what it was: the refused entry changed nothing.
+    let held = adapter
+        .held_writer_state(7)
+        .expect("the reader's state is readable")
+        .expect("the reader holds the writer");
+    assert_eq!(
+        held.held_lsn, 500,
+        "the watermark did not move over a refused entry"
+    );
+}
+
+// ── L2-T24: the identity of an applied position survives a restart ───────
+
+/// The identity of an applied position survives a restart, and a second,
+/// different entry at that position is still an equivocation.
+///
+/// The identity is the digest that tells a replay from an equivocation, and
+/// a reader that forgot it would accept the second entry — and its state
+/// would then depend on which of the two arrived last. The identity is
+/// rebuilt from the reader's **own log**, which is where the reader's state
+/// is persisted: a second file would be a second thing that can be lost.
+///
+/// See RFC-0978 §The requirements, R14, R20 and R26.
+#[test]
+fn l2_t24_the_identity_of_an_applied_position_survives_a_restart() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let db_path = tmp.path().join("reader.db");
+
+    {
+        let engine = Arc::new({
+            let engine = MVCCEngine::new(Config::with_path(db_path.to_string_lossy().into_owned()));
+            engine.open_engine().expect("open engine");
+            engine
+        });
+        {
+            let executor = Executor::new(Arc::clone(&engine));
+            executor
+                .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+                .expect("CREATE");
+        }
+        let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+        adapter
+            .apply_wal_entry(&seal(&replicated_insert(1, "theirs", 7, 1)))
+            .expect("the peer's entry applies");
+
+        engine.close_engine().expect("close");
+    }
+
+    // The reader restarts: the same file, opened again.
+    let engine = Arc::new({
+        let engine = MVCCEngine::new(Config::with_path(db_path.to_string_lossy().into_owned()));
+        engine.open_engine().expect("reopen engine");
+        engine
+    });
+    let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+
+    // The same entry again is a replay, and it is not applied twice.
+    adapter
+        .apply_wal_entry(&seal(&replicated_insert(1, "theirs", 7, 1)))
+        .expect("the replay is a no-op");
+
+    // A **different** entry at the same position is an equivocation, and the
+    // reader still sees it after the restart: the identity was rebuilt from
+    // the reader's own log.
+    let refused = adapter
+        .apply_wal_entry(&seal(&replicated_insert(1, "something else", 7, 1)))
+        .expect_err("the entry must be refused");
+    assert!(
+        refused.to_string().contains("equivocated"),
+        "the equivocation is still seen after the restart: {refused}"
+    );
+}

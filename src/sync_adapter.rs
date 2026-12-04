@@ -361,6 +361,24 @@ fn map_apply_cause(cause: crate::core::Error) -> SyncError {
         Error::WalEntryInapplicable { table, detail } => SyncError::EntryInapplicable {
             reason: format!("the entry for table '{table}' can never be applied: {detail}"),
         },
+        // The entry sits at a position whose **identity** the reader no
+        // longer holds: below the reader's retention floor the writer will
+        // not serve the position again, and the reader released the
+        // identity, so the entry cannot be checked against anything. It is
+        // refused rather than applied, and the cause is a cause of its own.
+        //
+        // See RFC-0978 §The requirements, R26.
+        Error::WalEntryUnverifiable {
+            table,
+            writer_epoch,
+            writer_lsn,
+        } => SyncError::EntryUnverifiable {
+            reason: format!(
+                "the entry for table '{table}' at writer position {writer_lsn} of writer \
+                 {writer_epoch} cannot be verified: the reader no longer holds the identity of \
+                 that position"
+            ),
+        },
         // The row's authority did not verify: the revoker's signature does
         // not hold, or the row's content address does not match the bytes
         // the signature covers.
