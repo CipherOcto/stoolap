@@ -1382,6 +1382,7 @@ impl Parser {
                 table_constraints: Vec::new(),
                 as_select: Some(Box::new(select_stmt)),
                 append_only: false,
+                node_local: false,
             });
         }
 
@@ -1419,6 +1420,25 @@ impl Parser {
             false
         };
 
+        // An optional **NODE LOCAL** clause: the table's rows are this node's
+        // own and are never replicated, so a replicated entry naming it is
+        // consumed as permanently inapplicable rather than applied.
+        //
+        // The word "node" is not a reserved keyword either: it is read from
+        // the token's text, so a table or a column may still be called
+        // "node".
+        //
+        // See RFC-0978 §The requirements, R30.
+        let node_local = if self.peek_token.literal.eq_ignore_ascii_case("node") {
+            self.next_token();
+            if !self.expect_keyword("LOCAL") {
+                return None;
+            }
+            true
+        } else {
+            false
+        };
+
         Some(CreateTableStatement {
             token,
             table_name,
@@ -1427,6 +1447,7 @@ impl Parser {
             table_constraints,
             as_select: None,
             append_only,
+            node_local,
         })
     }
 

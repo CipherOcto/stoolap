@@ -1027,6 +1027,23 @@ impl MVCCEngine {
         self.apply_wal_entry_mode(entry, ApplyMode::Recovery)
     }
 
+    /// Consume a writer position as **permanently inapplicable**.
+    ///
+    /// The entry at this position can never be applied — it names a row the
+    /// reader does not hold and may not hold, or it names a table whose rows
+    /// are this node's own. The position is consumed: the watermark moves over
+    /// it, the reader does not ask for it again, and the reader does not claim
+    /// a hole it can never fill.
+    ///
+    /// See RFC-0978 §The requirements, R10, R27 and R30.
+    fn consume_inapplicable(&self, writer_epoch: u64, writer_lsn: u64) {
+        let mut keys = self.applied_keys.lock().unwrap();
+        keys.record_inapplicable(writer_epoch, writer_lsn);
+        // The position is consumed: the watermark moves over it, and the
+        // reader does not name it as a hole.
+        keys.observe(writer_epoch, writer_lsn);
+    }
+
     /// The reader's own row id for a row the reader does not hold yet.
     ///
     /// The id is derived the way the reader's own insert derives it: the
@@ -1149,6 +1166,55 @@ impl MVCCEngine {
                         reason: reason.to_string(),
                     });
                 }
+
+                // A **node-local** table's rows are this node's own, so a
+                // peer's entry naming it can **never** be applied — whatever
+                // the operation is, and whatever the row it names holds.
+                //
+                // The entry is still **served**: the reader must learn that
+                // the position exists, or the writer's run would have a hole
+                // in it. So the position is **consumed as permanently
+                // inapplicable**, the watermark moves over it, and the reader
+                // does not claim a hole it can never fill.
+                //
+                // Without this the refusal was permanent: a migration tracker
+                // is per-node, every node writes its own rows, and R22 refuses
+                // a peer's write that would replace a row the reader wrote.
+                // Those refusals left holes that could never be filled, so the
+                // hold was never contiguous, and a reader that reports a torn
+                // hold for ever is a reader nothing can trust.
+                //
+                // See RFC-0978 §The requirements, R10, R27 and R30.
+                let table_name_lower = entry.table_name.to_lowercase();
+                if let Ok(store) = self.get_version_store(&table_name_lower) {
+                    if store.schema().kind.refuses_replication() {
+                        if mode == ApplyMode::Replicated {
+                            self.consume_inapplicable(entry.writer_epoch, entry.writer_lsn);
+                            return Err(Error::WalEntryInapplicable {
+                                table: table_name_lower,
+                                detail: format!(
+                                    "the table is node-local: its rows are this node's own and are \
+                                     never replicated, so the entry can never be applied (writer \
+                                     epoch {}, ordering key {})",
+                                    entry.writer_epoch, entry.writer_lsn
+                                ),
+                            });
+                        }
+                        // The recovery replays this node's own log, and the
+                        // relay puts a peer's entries into it. A relayed entry
+                        // for a node-local table is another node's bookkeeping,
+                        // and it is skipped rather than applied — exactly as
+                        // the recovery skips an entry for a table it does not
+                        // have.
+                        if entry.flags.contains(WalFlags::REMOTE) {
+                            tracing::warn!(
+                                table = %table_name_lower,
+                                "recovery: a relayed entry for a node-local table is left alone"
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
             }
         }
 
@@ -1181,6 +1247,30 @@ impl MVCCEngine {
                         return Err(Error::WalEntryInvalidIdentifier {
                             name: schema.table_name.clone(),
                             reason: reason.to_string(),
+                        });
+                    }
+
+                    // A peer's **node-local** table is not this node's table.
+                    // The entry may only reach here when the reader does not
+                    // have the table yet, so the pre-check above did not see
+                    // it; creating it here would put a second node's
+                    // bookkeeping in this node's file, and every row that
+                    // followed would be refused by R22 for ever.
+                    //
+                    // The position is consumed rather than left as a hole: the
+                    // entry is inapplicable by its own declaration, and the
+                    // reader can never apply it.
+                    //
+                    // See RFC-0978 §The requirements, R30.
+                    if schema.kind.refuses_replication() {
+                        self.consume_inapplicable(entry.writer_epoch, entry.writer_lsn);
+                        return Err(Error::WalEntryInapplicable {
+                            table: schema.table_name_lower.clone(),
+                            detail: format!(
+                                "the table is declared node-local, and a peer's node-local table \
+                                 is not this node's table (writer epoch {}, ordering key {})",
+                                entry.writer_epoch, entry.writer_lsn
+                            ),
                         });
                     }
                 }
@@ -1914,22 +2004,10 @@ impl MVCCEngine {
                                                     entry.writer_epoch,
                                                     entry.writer_lsn,
                                                 ) {
-                                                    {
-                                                        let mut keys =
-                                                            self.applied_keys.lock().unwrap();
-                                                        keys.record_inapplicable(
-                                                            entry.writer_epoch,
-                                                            entry.writer_lsn,
-                                                        );
-                                                        // The position is consumed:
-                                                        // the watermark moves over
-                                                        // it, and the reader does
-                                                        // not name it as a hole.
-                                                        keys.observe(
-                                                            entry.writer_epoch,
-                                                            entry.writer_lsn,
-                                                        );
-                                                    }
+                                                    self.consume_inapplicable(
+                                                        entry.writer_epoch,
+                                                        entry.writer_lsn,
+                                                    );
                                                     return Err(Error::WalEntryInapplicable {
                                                         table: table_name,
                                                         detail: format!(
@@ -8524,6 +8602,103 @@ mod tests {
             ),
         );
         store
+    }
+
+    /// An engine with one **node-local** table, `users`.
+    ///
+    /// The table's rows are this node's own and are never replicated, so a
+    /// replicated entry naming it can never be applied.
+    fn engine_with_node_local_users() -> MVCCEngine {
+        let engine = MVCCEngine::in_memory();
+        engine.open_engine().unwrap();
+        let schema = SchemaBuilder::new("users")
+            .column("id", DataType::Integer, false, true)
+            .column("name", DataType::Text, true, false)
+            .node_local()
+            .build();
+        engine.create_table(schema).unwrap();
+        engine
+    }
+
+    /// A replicated entry naming a node-local table is **consumed as
+    /// permanently inapplicable**, and the run is not held open over it.
+    ///
+    /// This is the topology that was permanently torn before: a migration
+    /// tracker is per-node, every node writes its own rows, and R22 refuses a
+    /// peer's write that would replace a row the reader wrote. Those refusals
+    /// left holes that could never be filled, so the hold was never
+    /// contiguous, and a reader that reports a torn hold for ever is a reader
+    /// nothing can trust.
+    ///
+    /// See RFC-0978 §The requirements, R10, R27 and R30.
+    #[test]
+    fn a_node_local_table_consumes_the_position_and_does_not_hold_the_run_open() {
+        let engine = engine_with_node_local_users();
+
+        // The reader wrote its own row under the key the writer's entry names.
+        reader_written_row(&engine, 1);
+
+        let refused = apply_sealed(&engine, &keyed_insert_entry(7, 1, 1))
+            .expect_err("a peer's row for a node-local table must be refused");
+        assert!(
+            matches!(
+                refused,
+                ApplyWalEntryError::Apply(Error::WalEntryInapplicable { .. })
+            ),
+            "the refusal has a cause of its own: {refused:?}"
+        );
+
+        // The position is consumed: the watermark moves over it, the reader
+        // does not ask for it again, and the run is not held open.
+        assert_eq!(
+            engine.applied_writer_key(7),
+            1,
+            "the watermark moves over the position"
+        );
+        assert!(
+            engine.missing_writer_keys(7).is_empty(),
+            "the reader does not claim a hole it can never fill"
+        );
+        assert_eq!(
+            engine.inapplicable_writer_positions(7),
+            vec![1],
+            "the position is recorded as permanently inapplicable"
+        );
+
+        // The peer's row did not land: the reader's own row is still there.
+        let store = engine.get_version_store("users").unwrap();
+        assert!(
+            store.holds_reader_own_row(1),
+            "the reader's own row survives the refusal"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A node-local table refuses the destructive operations too.
+    ///
+    /// The kind subsumes append-only: a table whose rows never arrive from a
+    /// peer needs no rule about which of a peer's operations are refused,
+    /// because all of them are.
+    ///
+    /// See RFC-0978 §The requirements, R30.
+    #[test]
+    fn a_node_local_table_refuses_a_replicated_delete() {
+        let engine = engine_with_node_local_users();
+        reader_written_row(&engine, 1);
+
+        let delete = delete_entry(7, 1, 1, vec![Value::integer(1), Value::text("mine")]);
+        let refused = apply_sealed(&engine, &delete).expect_err("a peer's delete must be refused");
+        assert!(
+            matches!(
+                refused,
+                ApplyWalEntryError::Apply(Error::WalEntryInapplicable { .. })
+            ),
+            "the refusal has a cause of its own: {refused:?}"
+        );
+        assert_eq!(engine.applied_writer_key(7), 1);
+
+        engine.close_engine().unwrap();
     }
 
     /// An engine with one **append-only** table, `users`.

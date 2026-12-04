@@ -188,6 +188,19 @@ impl Executor {
             schema_builder = schema_builder.append_only();
         }
 
+        // A **node-local** table's rows are this node's own and are never
+        // replicated. The kind travels with the schema, so a reader learns it
+        // from the replicated DDL and consumes the position as permanently
+        // inapplicable rather than applying the peer's row.
+        //
+        // The kind subsumes append-only, and it is applied last so that
+        // `APPEND ONLY NODE LOCAL` declares one thing and not two.
+        //
+        // See RFC-0978 §The requirements, R30.
+        if stmt.node_local {
+            schema_builder = schema_builder.node_local();
+        }
+
         // Pre-scan table constraints for composite-PK column names so we
         // can mark each participating column as primary_key = true when
         // it is added to the schema. Without this propagation, the

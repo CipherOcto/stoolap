@@ -243,7 +243,7 @@ pub struct ForeignKeyConstraint {
 /// reader refuses the destructive operations against an append-only table
 /// whatever the peer asks for.
 ///
-/// See RFC-0978 §The requirements, R12.
+/// See RFC-0978 §The requirements, R12 and R30.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TableKind {
     /// The table's rows may be updated, deleted, truncated and dropped.
@@ -252,6 +252,27 @@ pub enum TableKind {
     /// The table's rows are only ever inserted. A replicated delete,
     /// truncate and drop are refused against it.
     AppendOnly,
+    /// The table's rows belong to **this node** and are never replicated.
+    ///
+    /// A node-local table is per-node bookkeeping: each node writes its own
+    /// rows and a peer's rows would be a second node's facts in this node's
+    /// file. The writer still **serves** the entries — a reader must learn
+    /// that the positions exist, or the writer's run would have holes in it —
+    /// and the reader **consumes the position as permanently inapplicable**
+    /// without applying it.
+    ///
+    /// Without this kind the refusals were permanent holes: a migration
+    /// tracker is per-node, every node writes its own rows, and R22 refuses a
+    /// peer's write that would replace a row the reader wrote. Those refusals
+    /// could never be applied, so the hold was never contiguous, and a reader
+    /// that reported a torn hold forever is a reader nothing can trust.
+    ///
+    /// The kind subsumes `AppendOnly`: a table whose rows never arrive from a
+    /// peer needs no rule about which of a peer's operations are refused,
+    /// because all of them are.
+    ///
+    /// See RFC-0978 §The requirements, R30.
+    NodeLocal,
 }
 
 impl TableKind {
@@ -260,17 +281,34 @@ impl TableKind {
         match self {
             TableKind::Mutable => 0,
             TableKind::AppendOnly => 1,
+            TableKind::NodeLocal => 2,
         }
     }
 
     /// The kind a byte stands for. An unknown byte is a **mutable** table: a
     /// kind that cannot be read is a kind that cannot refuse anything, and
     /// the reader that refuses nothing is the reader that loses a row.
+    ///
+    /// The same fail-open applies to `NodeLocal`: a byte this build does not
+    /// know is a table this build replicates. The bytes are written by
+    /// [`TableKind::as_u8`] and read back here, so a round trip is exact and
+    /// an unknown byte can only come from a build that is newer than this
+    /// one — a build whose reader must not be this one's reader.
     pub fn from_u8(byte: u8) -> TableKind {
         match byte {
             1 => TableKind::AppendOnly,
+            2 => TableKind::NodeLocal,
             _ => TableKind::Mutable,
         }
+    }
+
+    /// Whether a replicated entry for this table can **ever** be applied.
+    ///
+    /// A node-local table's rows are this node's own, so a peer's write
+    /// naming it can never be applied — whatever the peer's operation is, and
+    /// whatever the row it names holds.
+    pub fn refuses_replication(self) -> bool {
+        matches!(self, TableKind::NodeLocal)
     }
 }
 
@@ -902,6 +940,19 @@ impl SchemaBuilder {
     /// See RFC-0978 §The requirements, R12.
     pub fn append_only(mut self) -> Self {
         self.kind = TableKind::AppendOnly;
+        self
+    }
+
+    /// Declare the table **node-local**: its rows are this node's own and are
+    /// never replicated.
+    ///
+    /// A replicated entry naming it is consumed as permanently inapplicable,
+    /// so the writer's run is not held open over a position this node can
+    /// never fill.
+    ///
+    /// See RFC-0978 §The requirements, R30.
+    pub fn node_local(mut self) -> Self {
+        self.kind = TableKind::NodeLocal;
         self
     }
 

@@ -1635,6 +1635,11 @@ pub struct CreateTableStatement {
     ///
     /// See RFC-0978 §The requirements, R12.
     pub append_only: bool,
+    /// Whether the table is **node-local**: its rows are this node's own and
+    /// are never replicated.
+    ///
+    /// See RFC-0978 §The requirements, R30.
+    pub node_local: bool,
 }
 
 impl fmt::Display for CreateTableStatement {
@@ -1662,6 +1667,9 @@ impl fmt::Display for CreateTableStatement {
         result.push(')');
         if self.append_only {
             result.push_str(" APPEND ONLY");
+        }
+        if self.node_local {
+            result.push_str(" NODE LOCAL");
         }
         write!(f, "{}", result)
     }
@@ -2398,6 +2406,7 @@ mod tests {
             table_name: Identifier::new(make_token(TokenType::Identifier, "users"), "users"),
             if_not_exists: true,
             append_only: false,
+            node_local: false,
             columns: vec![
                 ColumnDefinition {
                     name: Identifier::new(make_token(TokenType::Identifier, "id"), "id"),
