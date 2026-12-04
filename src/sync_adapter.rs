@@ -57,9 +57,9 @@ use parking_lot::Mutex;
 use octo_sync::adapter::{DatabaseSyncAdapter, SnapshotSegment as AdapterSegment};
 use octo_sync::error::SyncError;
 use octo_sync::types::{
-    BatchApplyFailure, BatchApplyOutcome, Lsn, MissionId, NodeId, ReaderRow, RowOrigin, RowValue,
-    SegmentIndex, ServedRange, SnapshotInstallOutcome, SnapshotSet, TableId, WalGap, WalRange,
-    WriterEpoch, WriterState,
+    BatchApplyFailure, BatchApplyOutcome, Lsn, MissionId, NodeId, OwnWriter, ReaderRow, RowOrigin,
+    RowValue, SegmentIndex, ServedRange, SnapshotInstallOutcome, SnapshotSet, TableId, WalGap,
+    WalRange, WriterEpoch, WriterState,
 };
 
 use crate::core::Value;
@@ -806,6 +806,32 @@ impl DatabaseSyncAdapter for StoolapAdapter {
         Ok(self.engine.lock().held_writer_is_contiguous(writer_epoch))
     }
 
+    fn own_writer(&self) -> Result<Option<OwnWriter>, SyncError> {
+        // The node's own writer, stated in its own number space: the epoch it
+        // writes under and its position in **that** space.
+        //
+        // The file's LSN is a different counter — it counts the entries this
+        // node relays as well — so a watermark taken from it would overshoot
+        // the node's true position as a writer, and a gate comparing the two
+        // would read a behind node as level.
+        //
+        // An epoch of zero is never a writer's epoch: a node with no writer of
+        // its own — an engine with no persistence, so no run and nothing to
+        // serve from — is **not a writer**, which is a different statement from
+        // a writer that has not written anything yet.
+        //
+        // See RFC-0978 §The requirements, R29.
+        let engine = self.engine.lock();
+        let writer_epoch = engine.own_writer_epoch();
+        if writer_epoch == 0 {
+            return Ok(None);
+        }
+        Ok(Some(OwnWriter {
+            writer_epoch,
+            writer_lsn: engine.own_writer_lsn(),
+        }))
+    }
+
     fn apply_wal_entry(&self, entry: &[u8]) -> Result<(), SyncError> {
         // The entry's integrity check is verified **before** the entry is
         // applied, and the entry that is applied is the entry without the
@@ -1413,6 +1439,46 @@ mod tests {
             state.holds_state,
             "a reader whose run is unbroken does hold the state"
         );
+    }
+
+    #[test]
+    fn the_node_states_its_own_writer_in_its_own_number_space() {
+        // The statement that makes an advertisement admissible: the node says
+        // which writer it is, and where it is in **that** writer's space.
+        //
+        // See RFC-0978 §The requirements, R29.
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let db_path = tmp.path().join("own_writer.db");
+        let config =
+            crate::storage::config::Config::with_path(db_path.to_string_lossy().into_owned());
+        let engine = MVCCEngine::new(config);
+        engine.open_engine().unwrap();
+        let engine = Arc::new(engine);
+        let adapter = adapter_with_key(Arc::clone(&engine));
+
+        let own = adapter
+            .own_writer()
+            .unwrap()
+            .expect("a node with a log is a writer");
+        assert_ne!(own.writer_epoch, 0, "a writer's epoch is never zero");
+        assert_eq!(own.writer_epoch, engine.own_writer_epoch());
+        assert_eq!(
+            own.writer_lsn,
+            engine.own_writer_lsn(),
+            "the watermark is the node's own position, not the file's LSN"
+        );
+    }
+
+    #[test]
+    fn a_node_with_no_writer_of_its_own_says_so() {
+        // An in-memory engine has no persistence, so it has no writer epoch and
+        // no run of its own: it is **not a writer**, which is a different
+        // statement from a writer that has not written anything yet, and it
+        // must not be read as advertising a watermark of zero.
+        let engine = Arc::new(engine_with_users());
+        let adapter = adapter_with_key(Arc::clone(&engine));
+        assert_eq!(engine.own_writer_epoch(), 0);
+        assert_eq!(adapter.own_writer().unwrap(), None);
     }
 
     #[test]
