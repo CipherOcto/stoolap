@@ -1424,16 +1424,21 @@ impl Parser {
         // own and are never replicated, so a replicated entry naming it is
         // consumed as permanently inapplicable rather than applied.
         //
-        // The word "node" is not a reserved keyword either: it is read from
-        // the token's text, so a table or a column may still be called
-        // "node".
+        // Neither word is a reserved keyword, so both are read from the
+        // token's text — the way `append` is — and a table or a column may
+        // still be called `node` or `local`.
         //
         // See RFC-0978 §The requirements, R30.
         let node_local = if self.peek_token.literal.eq_ignore_ascii_case("node") {
             self.next_token();
-            if !self.expect_keyword("LOCAL") {
+            if !self.peek_token.literal.eq_ignore_ascii_case("local") {
+                self.add_error(format!(
+                    "expected LOCAL after NODE, got {}",
+                    Self::format_token_for_error(&self.peek_token)
+                ));
                 return None;
             }
+            self.next_token();
             true
         } else {
             false
@@ -3003,6 +3008,47 @@ mod tests {
         let result =
             parse_stmt("CREATE TABLE emb (id INTEGER, embedding VECTOR(128) QUANTIZE = PQ(8))");
         assert!(result.is_some(), "Failed to parse VECTOR QUANTIZE = PQ(8)");
+    }
+
+    #[test]
+    fn test_parse_create_table_node_local() {
+        // The table's kind is declared in the DDL and travels with the schema:
+        // a reader learns from the replicated DDL that the table's rows are
+        // this node's own and are never replicated.
+        //
+        // Neither `node` nor `local` is a reserved keyword, so both are read
+        // from the token's text — a column may still be called either.
+        //
+        // See RFC-0978 §The requirements, R30.
+        let stmt = parse_stmt("CREATE TABLE tracker (version INTEGER) NODE LOCAL").unwrap();
+        match stmt {
+            Statement::CreateTable(create) => {
+                assert!(create.node_local, "the table must be node-local");
+                assert!(!create.append_only, "node-local is not append-only");
+            }
+            _ => panic!("expected CreateTableStatement"),
+        }
+
+        // A column may be called `node`, and the clause is still recognised.
+        let stmt = parse_stmt("CREATE TABLE t (node INTEGER, local TEXT)").unwrap();
+        match stmt {
+            Statement::CreateTable(create) => {
+                assert!(
+                    !create.node_local,
+                    "a column called `node` is not a NODE LOCAL clause"
+                );
+            }
+            _ => panic!("expected CreateTableStatement"),
+        }
+
+        // A table that says nothing replicates.
+        let stmt = parse_stmt("CREATE TABLE users (id INTEGER)").unwrap();
+        match stmt {
+            Statement::CreateTable(create) => {
+                assert!(!create.node_local, "a plain table is not node-local");
+            }
+            _ => panic!("expected CreateTableStatement"),
+        }
     }
 
     #[test]
