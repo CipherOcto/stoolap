@@ -269,6 +269,22 @@ pub enum Error {
         detail: String,
     },
 
+    /// The entry names a row the reader does not hold and may not hold, so
+    /// it can never be applied.
+    ///
+    /// The reader consumes the position — the watermark moves over it — and
+    /// records it as permanently inapplicable, so that it does not hold the
+    /// writer's run open and the reader does not claim a hole it can never
+    /// fill.
+    ///
+    /// This cause is **distinguishable** from every other refusal: an entry
+    /// that is missing may arrive later and is asked for again, and an entry
+    /// that can never be applied is not.
+    ///
+    /// See RFC-0978 §The requirements, R9 and R27.
+    #[error("replicated entry for table '{table}' can never be applied: {detail}")]
+    WalEntryInapplicable { table: String, detail: String },
+
     /// The entry's ordering key is at or below the reader's watermark.
     #[error(
         "replicated entry ordering key {actual} is not above the applied watermark {expected}"

@@ -659,6 +659,18 @@ impl MVCCEngine {
                 // Mark that we're loading from disk to prevent WAL writes during recovery
                 self.loading_from_disk.store(true, Ordering::Release);
 
+                // The writers' **published starts** are read back before the
+                // log is replayed: the reader's openings are attested cuts,
+                // and the log's replay has to know where the runs begin.
+                //
+                // See RFC-0978 §The requirements, R23 and R27.
+                for (writer_epoch, start) in pm.writer_starts() {
+                    self.applied_keys
+                        .lock()
+                        .unwrap()
+                        .note_start(writer_epoch, start);
+                }
+
                 // Try to load from snapshots first (for faster recovery)
                 let snapshot_lsn = self.load_snapshots()?;
 
@@ -1845,7 +1857,62 @@ impl MVCCEngine {
                                             }
                                             None => {
                                                 // The row is not held, and the
-                                                // delete is refused. If the
+                                                // delete is refused — unless
+                                                // the delete can never be
+                                                // applied at all.
+                                                //
+                                                // The reader may never hold the
+                                                // row when the writer's run
+                                                // begins above it. The opening
+                                                // the reader holds is a cut the
+                                                // writer attested, the run the
+                                                // reader holds is the writer's
+                                                // whole run from that opening,
+                                                // and the row was created below
+                                                // the opening or never existed.
+                                                // The writer's own state does not
+                                                // hold it either.
+                                                //
+                                                // Such a delete is **permanently
+                                                // inapplicable**: the position
+                                                // is consumed, the reader does
+                                                // not ask for it again, and it
+                                                // does not hold the writer's run
+                                                // open.
+                                                //
+                                                // See RFC-0978 §The
+                                                // requirements, R10 and R27.
+                                                if self.delete_is_inapplicable(
+                                                    entry.writer_epoch,
+                                                    entry.writer_lsn,
+                                                ) {
+                                                    {
+                                                        let mut keys =
+                                                            self.applied_keys.lock().unwrap();
+                                                        keys.record_inapplicable(
+                                                            entry.writer_epoch,
+                                                            entry.writer_lsn,
+                                                        );
+                                                        // The position is consumed:
+                                                        // the watermark moves over
+                                                        // it, and the reader does
+                                                        // not name it as a hole.
+                                                        keys.observe(
+                                                            entry.writer_epoch,
+                                                            entry.writer_lsn,
+                                                        );
+                                                    }
+                                                    return Err(Error::WalEntryInapplicable {
+                                                        table: table_name,
+                                                        detail: format!(
+                                                            "the delete names a row the reader does not \
+                                                             hold and may not hold, and it can never be \
+                                                             applied (writer epoch {}, ordering key {})",
+                                                            entry.writer_epoch, entry.writer_lsn
+                                                        ),
+                                                    });
+                                                }
+                                                // If the
                                                 // delete is **below** the run
                                                 // the reader opened, the
                                                 // refusal is not the end of
@@ -2232,14 +2299,36 @@ impl MVCCEngine {
                                     // not move over a position the reader did
                                     // not apply.
                                     //
+                                    // Unless the delete can **never** be
+                                    // applied: the reader may never hold the
+                                    // row, and the position is consumed, so
+                                    // the watermark moves over it and the
+                                    // reader does not ask for it again.
+                                    //
                                     // See RFC-0978 §The requirements, R1, R9,
                                     // R10 and R27.
-                                    tracing::warn!(
-                                        table = %table_name,
-                                        "recovery: a peer's delete names a key this reader \
-                                         does not hold, and it is skipped"
-                                    );
-                                    applied = false;
+                                    if self.delete_is_inapplicable(
+                                        entry.writer_epoch,
+                                        entry.writer_lsn,
+                                    ) {
+                                        let mut keys = self.applied_keys.lock().unwrap();
+                                        keys.record_inapplicable(
+                                            entry.writer_epoch,
+                                            entry.writer_lsn,
+                                        );
+                                        tracing::warn!(
+                                            table = %table_name,
+                                            "recovery: a peer's delete names a key this reader \
+                                             may never hold, and the position is consumed"
+                                        );
+                                    } else {
+                                        tracing::warn!(
+                                            table = %table_name,
+                                            "recovery: a peer's delete names a key this reader \
+                                             does not hold, and it is skipped"
+                                        );
+                                        applied = false;
+                                    }
                                 }
                             }
                         }
@@ -2447,6 +2536,34 @@ impl MVCCEngine {
         }
         let mut keys = self.applied_keys.lock().unwrap();
         keys.record_missing(entry.writer_epoch, entry.writer_lsn);
+    }
+
+    /// Whether a delete at this position can **never** be applied.
+    ///
+    /// The delete names a row the reader does not hold. The reader may never
+    /// hold it when the writer's run begins above it: the opening the reader
+    /// holds is a cut the writer **attested** — a snapshot's cut, or the point
+    /// the writer published for that epoch — and the run the reader holds is
+    /// the writer's whole run from that opening.
+    ///
+    /// The run below the delete must also be whole in the reader's hands: the
+    /// reader has applied every position from the opening to the one before
+    /// this delete, so the writer's run created no row the reader does not
+    /// hold.
+    ///
+    /// See RFC-0978 §The requirements, R23 and R27.
+    fn delete_is_inapplicable(&self, epoch: u64, lsn: u64) -> bool {
+        if lsn == 0 {
+            return false;
+        }
+        let keys = self.applied_keys.lock().unwrap();
+        // The opening must be attested: without it the reader cannot tell
+        // that the writer's log does not go back that far.
+        if !keys.opening_is_attested(epoch) {
+            return false;
+        }
+        // And the run below the delete must be whole in the reader's hands.
+        keys.watermark(epoch).saturating_add(1) >= lsn
     }
 
     /// Record the writer key the reader has just applied.
@@ -5307,6 +5424,13 @@ impl MVCCEngine {
             .map_err(ApplyWalEntryError::Apply)?;
 
         if let Err(e) = self.apply_wal_entry_mode(wal_entry.clone(), ApplyMode::Replicated) {
+            if matches!(e, Error::WalEntryInapplicable { .. }) {
+                // The position is consumed, so the claim on it stands: a
+                // second entry at this position is an equivocation.
+                //
+                // See RFC-0978 §The requirements, R27.
+                return Err(ApplyWalEntryError::Apply(e));
+            }
             // The apply failed, so the reader does not hold that entry: the
             // position is given back, and the entry that really sits at it
             // is not an equivocation.
@@ -5410,12 +5534,27 @@ impl MVCCEngine {
         //
         // The replicated apply aborts on a failure. A peer that is told an
         // apply succeeded when it did not will never ask for that entry again.
+        //
+        // An entry that can **never** be applied is the exception. The
+        // position is consumed — the reader does not hold the row and never
+        // will — so the reader's log says so, and the watermark is rebuilt
+        // over it after a restart. The entry still goes into the log, and the
+        // reader still reports the refusal, with a cause of its own.
+        //
+        // See RFC-0978 §The requirements, R14 and R27.
+        let mut inapplicable = None;
         if let Err(e) = self.apply_wal_entry_mode(wal_entry.clone(), ApplyMode::Replicated) {
-            // The apply failed, so the reader does not hold that entry: the
-            // position is given back, and the entry that really sits at it
-            // is not an equivocation.
-            self.release_writer_position(&wal_entry, &digest);
-            return Err(ApplyWalEntryError::Apply(e));
+            if matches!(e, Error::WalEntryInapplicable { .. }) {
+                // The position is consumed, so the claim on it stands: a
+                // second entry at this position is an equivocation.
+                inapplicable = Some(e);
+            } else {
+                // The apply failed, so the reader does not hold that entry:
+                // the position is given back, and the entry that really sits
+                // at it is not an equivocation.
+                self.release_writer_position(&wal_entry, &digest);
+                return Err(ApplyWalEntryError::Apply(e));
+            }
         }
 
         // Step 2: Re-enter into local WAL (chain relay support)
@@ -5497,6 +5636,13 @@ impl MVCCEngine {
             self.observe_writer_key(writer_epoch, writer_lsn);
         }
 
+        // The entry is in the log and the position is consumed, and the
+        // refusal is reported with a cause of its own: the peer is told
+        // that this entry can never be applied, so it stops sending it.
+        if let Some(e) = inapplicable {
+            return Err(ApplyWalEntryError::Apply(e));
+        }
+
         Ok(())
     }
 
@@ -5555,6 +5701,14 @@ impl MVCCEngine {
             .lock()
             .unwrap()
             .note_start(writer_epoch, start);
+        // The point is written down: a restart must not forget it, or the
+        // reader would treat the writer's retired history as a hole it can
+        // never fill.
+        //
+        // See RFC-0978 §The requirements, R23 and R27.
+        if let Some(pm) = self.persistence.as_ref().as_ref() {
+            pm.record_writer_start(writer_epoch, start)?;
+        }
         Ok(())
     }
 
@@ -5600,6 +5754,20 @@ impl MVCCEngine {
     /// See RFC-0978 §The requirements, R10.
     pub fn missing_writer_keys(&self, writer_epoch: u64) -> Vec<u64> {
         self.applied_keys.lock().unwrap().missing(writer_epoch)
+    }
+
+    /// The writer positions recorded as **permanently inapplicable**.
+    ///
+    /// An entry at one of these positions names a row the reader does not
+    /// hold and may not hold, so it can never be applied. The position is
+    /// consumed, and the reader does not ask for it again.
+    ///
+    /// See RFC-0978 §The requirements, R27.
+    pub fn inapplicable_writer_positions(&self, writer_epoch: u64) -> Vec<u64> {
+        self.applied_keys
+            .lock()
+            .unwrap()
+            .inapplicable_positions(writer_epoch)
     }
 
     /// Whether the reader holds the writer's state at its watermark.
@@ -9865,6 +10033,103 @@ mod tests {
         assert!(
             engine.holds_writer_state(7),
             "the opening is attested, and the run is unbroken"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A delete the reader can **never** apply does not hold the run open.
+    ///
+    /// The delete names a row the reader does not hold, and may not hold:
+    /// the writer's run begins above it, so the row was created below the
+    /// opening or never existed. The position is consumed, the reader does
+    /// not ask for it again, and the refusal has a cause of its own.
+    ///
+    /// See RFC-0978 §The requirements, R9, R10, R23 and R27.
+    #[test]
+    fn a_delete_that_can_never_be_applied_does_not_hold_the_run_open() {
+        let engine = engine_with_users();
+
+        // The writer published where its run starts, and the reader opened
+        // its run there.
+        engine
+            .note_writer_start(7, 500)
+            .expect("the published start is taken");
+        let first = keyed_insert_entry(7, 500, 500);
+        apply_sealed(&engine, &first).expect("the first entry must be applied");
+        assert_eq!(engine.applied_writer_key(7), 500);
+
+        // The delete names a row the reader does not hold and may not hold.
+        let delete = delete_entry(7, 501, 999, vec![Value::integer(999), Value::text("a")]);
+        let refused = apply_sealed(&engine, &delete).expect_err("the delete must be refused");
+        assert!(
+            matches!(
+                refused,
+                ApplyWalEntryError::Apply(Error::WalEntryInapplicable { .. })
+            ),
+            "the refusal has a cause of its own: {refused:?}"
+        );
+
+        // The position is consumed: the watermark moves over it, the reader
+        // does not ask for it again, and the run is not held open.
+        assert_eq!(
+            engine.applied_writer_key(7),
+            501,
+            "the watermark moves over the position"
+        );
+        assert!(
+            engine.missing_writer_keys(7).is_empty(),
+            "the reader does not claim a hole it can never fill"
+        );
+        assert_eq!(
+            engine.inapplicable_writer_positions(7),
+            vec![501],
+            "the position is recorded as permanently inapplicable"
+        );
+        assert!(
+            engine.holds_writer_state(7),
+            "the run is not held open by an entry that can never be applied"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A delete of a row the reader **may** hold is a hole, and is named.
+    ///
+    /// Without an attested opening the reader cannot tell that the writer's
+    /// log does not go back that far, so the row may still arrive, and the
+    /// position is asked for again.
+    ///
+    /// See RFC-0978 §The requirements, R9, R10 and R27.
+    #[test]
+    fn a_delete_of_a_row_the_reader_may_hold_is_a_hole() {
+        let engine = engine_with_users();
+
+        let first = keyed_insert_entry(7, 500, 500);
+        apply_sealed(&engine, &first).expect("the first entry must be applied");
+
+        let delete = delete_entry(7, 501, 999, vec![Value::integer(999), Value::text("a")]);
+        let refused = apply_sealed(&engine, &delete).expect_err("the delete must be refused");
+        assert!(
+            matches!(
+                refused,
+                ApplyWalEntryError::Apply(Error::WalEntryDecode { .. })
+            ),
+            "the refusal is the ordinary one: {refused:?}"
+        );
+
+        assert!(
+            engine.missing_writer_keys(7).contains(&501),
+            "the position is named, and the peer is asked for it again"
+        );
+        assert_eq!(
+            engine.applied_writer_key(7),
+            500,
+            "the watermark does not move over a position the reader did not apply"
+        );
+        assert!(
+            engine.inapplicable_writer_positions(7).is_empty(),
+            "the position is not permanently inapplicable"
         );
 
         engine.close_engine().unwrap();

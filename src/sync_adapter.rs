@@ -352,6 +352,15 @@ fn map_apply_cause(cause: crate::core::Error) -> SyncError {
                 "the entry for table '{table}' asks for '{operation}', which is refused: {detail}"
             ),
         },
+        // The entry can **never** be applied, and the peer has to be told
+        // so: an entry that is missing may arrive later and is asked for
+        // again, and an entry that can never be applied is not. The cause
+        // is a cause of its own.
+        //
+        // See RFC-0978 §The requirements, R9 and R27.
+        Error::WalEntryInapplicable { table, detail } => SyncError::EntryInapplicable {
+            reason: format!("the entry for table '{table}' can never be applied: {detail}"),
+        },
         // The row's authority did not verify: the revoker's signature does
         // not hold, or the row's content address does not match the bytes
         // the signature covers.

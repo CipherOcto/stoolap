@@ -1244,3 +1244,121 @@ fn l2_t21_the_writer_publishes_where_its_run_starts() {
         "the keys below the opening are named: the reader does not know that they are retired"
     );
 }
+
+/// A replicated **delete** that names a row by its key.
+fn replicated_delete(row_id: i64, name: &str, writer_epoch: u64, writer_lsn: u64) -> Vec<u8> {
+    use stoolap::core::{Row, Value};
+    use stoolap::storage::mvcc::persistence::serialize_row_version_with_names;
+    use stoolap::storage::mvcc::version_store::RowVersion;
+    use stoolap::storage::mvcc::wal_manager::{WALEntry, WALOperationType};
+
+    let version = RowVersion::new(
+        1,
+        Row::from_values(vec![Value::integer(row_id), Value::text(name)]),
+    );
+    let names = vec!["id".to_string(), "name".to_string()];
+    let data =
+        serialize_row_version_with_names(&version, &names).expect("serialize the row version");
+    let mut entry = WALEntry::new(
+        1,
+        "users".to_string(),
+        row_id,
+        WALOperationType::Delete,
+        data,
+    );
+    entry.writer_epoch = writer_epoch;
+    entry.writer_lsn = writer_lsn;
+    entry.encode()
+}
+
+// ── L2-T22: a delete that can never be applied does not hold the run open ─
+
+/// A replicated delete that names a row the reader does not hold and may
+/// not hold is **permanently inapplicable**: the position is consumed, the
+/// reader does not ask for it again, and the run is not held open.
+///
+/// The reader knows the row is out of reach because the writer published
+/// where its run starts: the opening is an attested cut, and the run the
+/// reader holds is the writer's whole run from there. The reader's opening
+/// is its own assumption, so the row may still arrive — and the position is
+/// asked for again.
+///
+/// See RFC-0978 §The requirements, R9, R10, R23 and R27.
+#[test]
+fn l2_t22_a_delete_that_can_never_be_applied_does_not_hold_the_run_open() {
+    let tmp = TempDir::new().expect("create temp dir");
+    let db_path = tmp.path().join("reader.db");
+
+    {
+        let engine = Arc::new({
+            let engine = MVCCEngine::new(Config::with_path(db_path.to_string_lossy().into_owned()));
+            engine.open_engine().expect("open engine");
+            engine
+        });
+        {
+            let executor = Executor::new(Arc::clone(&engine));
+            executor
+                .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+                .expect("CREATE");
+        }
+        let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+
+        // The writer published where its run starts, and the reader took it.
+        adapter
+            .note_writer_start(7, 500)
+            .expect("the published start is taken");
+        adapter
+            .apply_wal_entry(&seal(&replicated_insert(500, "a", 7, 500)))
+            .expect("the peer's entry applies");
+
+        // The delete names a row the reader does not hold and may not hold.
+        let refused = adapter
+            .apply_wal_entry(&seal(&replicated_delete(999, "gone", 7, 501)))
+            .expect_err("the delete must be refused");
+        assert!(
+            refused.to_string().contains("can never be applied"),
+            "the refusal has a cause of its own: {refused}"
+        );
+
+        // The position is consumed: the watermark moves over it, and the
+        // reader does not claim a hole it can never fill.
+        let held = adapter
+            .held_writer_state(7)
+            .expect("the reader's state is readable")
+            .expect("the reader holds the writer");
+        assert_eq!(held.held_lsn, 501, "the watermark moves over the position");
+        assert!(held.holds_state, "the run is not held open");
+        assert!(
+            engine.missing_writer_keys(7).is_empty(),
+            "the reader does not claim a hole it can never fill"
+        );
+        assert_eq!(
+            engine.inapplicable_writer_positions(7),
+            vec![501],
+            "the position is recorded as permanently inapplicable"
+        );
+
+        engine.close_engine().expect("close");
+    }
+
+    // The reader restarts: the watermark is rebuilt over the consumed
+    // position, and the position is not asked for again.
+    let engine = Arc::new({
+        let engine = MVCCEngine::new(Config::with_path(db_path.to_string_lossy().into_owned()));
+        engine.open_engine().expect("reopen engine");
+        engine
+    });
+    let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+    let held = adapter
+        .held_writer_state(7)
+        .expect("the reader's state is readable")
+        .expect("the reader rebuilt the watermark from its own log");
+    assert_eq!(
+        held.held_lsn, 501,
+        "the watermark is rebuilt over the position the reader consumed"
+    );
+    assert!(
+        engine.missing_writer_keys(7).is_empty(),
+        "the reader does not claim a hole it can never fill"
+    );
+}

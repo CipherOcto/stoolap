@@ -94,6 +94,17 @@ pub enum KeyOutcome {
 /// The writer keys a reader has applied, per writer epoch.
 #[derive(Clone, Debug, Default)]
 pub struct AppliedKeys {
+    /// The **positions recorded as permanently inapplicable**, per writer
+    /// epoch.
+    ///
+    /// A position is inapplicable when the entry at it can never be applied:
+    /// it names a row the reader does not hold and may not hold. The reader
+    /// consumes it — the watermark moves over it — and it does not ask for it
+    /// again.
+    ///
+    /// See RFC-0978 §The requirements, R27.
+    inapplicable: BTreeMap<u64, BTreeSet<u64>>,
+
     /// The key the applied run opens at, per writer epoch. This is the
     /// snapshot cut, or the first entry the reader applied for that epoch.
     base: BTreeMap<u64, u64>,
@@ -269,7 +280,7 @@ impl AppliedKeys {
     /// for a hole.
     ///
     /// See RFC-0978 §The requirements, R23.
-    fn opening_is_attested(&self, epoch: u64) -> bool {
+    pub fn opening_is_attested(&self, epoch: u64) -> bool {
         let Some(base) = self.base.get(&epoch).copied() else {
             return false;
         };
@@ -681,6 +692,41 @@ impl AppliedKeys {
     /// refusable entries does not make the reader's memory grow.
     ///
     /// See RFC-0978 §The requirements, R9, R10 and R17.
+    /// Record a position as **permanently inapplicable**.
+    ///
+    /// The entry at this position names a row the reader does not hold and
+    /// may not hold, so it can never be applied. The position is consumed:
+    /// the watermark moves over it, the reader does not ask for it again, and
+    /// the reader does not claim a hole it can never fill.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R27.
+    pub fn record_inapplicable(&mut self, epoch: u64, lsn: u64) {
+        if lsn == 0 {
+            return;
+        }
+        if self.tracks_too_many_writers(epoch) {
+            return;
+        }
+        self.track_writer(epoch);
+        self.inapplicable.entry(epoch).or_default().insert(lsn);
+    }
+
+    /// Whether a position was recorded as permanently inapplicable.
+    pub fn is_inapplicable(&self, epoch: u64, lsn: u64) -> bool {
+        self.inapplicable
+            .get(&epoch)
+            .map(|positions| positions.contains(&lsn))
+            .unwrap_or(false)
+    }
+
+    /// The positions recorded as permanently inapplicable, for a writer.
+    pub fn inapplicable_positions(&self, epoch: u64) -> Vec<u64> {
+        self.inapplicable
+            .get(&epoch)
+            .map(|positions| positions.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
     pub fn record_missing(&mut self, epoch: u64, lsn: u64) {
         if lsn == 0 {
             return;

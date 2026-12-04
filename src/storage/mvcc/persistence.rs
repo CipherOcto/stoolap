@@ -21,6 +21,7 @@
 //!
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use rustc_hash::FxHashMap;
@@ -680,6 +681,73 @@ impl PersistenceManager {
         self.meta.last_snapshot_time.store(now, Ordering::Release);
 
         Ok(checkpoint_lsn)
+    }
+
+    /// The file the **published starts** of the writers are kept in.
+    ///
+    /// The writer publishes where its run starts, and the reader opens its
+    /// run there. The point is a fact about the writer, and a restart must
+    /// not forget it: a reader that forgot it would treat the writer's
+    /// retired history as a hole it can never fill, and would hold its run
+    /// open over an entry that can never be applied.
+    ///
+    /// See RFC-0978 §The requirements, R23 and R27.
+    fn writer_starts_path(&self) -> PathBuf {
+        self.path.join("writer_starts.bin")
+    }
+
+    /// Record the point a writer **published** for its run.
+    ///
+    /// The point is written down as it is heard, and read back on the next
+    /// open. A record is a pair of numbers: the writer's epoch and the point
+    /// its run starts at.
+    ///
+    /// See RFC-0978 §The requirements, R23 and R27.
+    pub fn record_writer_start(&self, writer_epoch: u64, start: u64) -> Result<()> {
+        if !self.is_enabled() || writer_epoch == 0 || start == 0 {
+            return Ok(());
+        }
+        let path = self.writer_starts_path();
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| Error::internal(format!("failed to open the writer starts file: {e}")))?;
+        let mut record = [0u8; 16];
+        record[..8].copy_from_slice(&writer_epoch.to_le_bytes());
+        record[8..].copy_from_slice(&start.to_le_bytes());
+        file.write_all(&record)
+            .map_err(|e| Error::internal(format!("failed to write the writer starts file: {e}")))?;
+        Ok(())
+    }
+
+    /// The points the writers **published** for their runs.
+    ///
+    /// A writer that published two points has a run that begins at the
+    /// earlier of them, so the earlier one is the one that is read back.
+    ///
+    /// See RFC-0978 §The requirements, R23 and R27.
+    pub fn writer_starts(&self) -> Vec<(u64, u64)> {
+        if !self.is_enabled() {
+            return Vec::new();
+        }
+        let path = self.writer_starts_path();
+        let Ok(bytes) = fs::read(&path) else {
+            return Vec::new();
+        };
+        let mut starts: Vec<(u64, u64)> = Vec::new();
+        for record in bytes.chunks_exact(16) {
+            let epoch = u64::from_le_bytes(record[..8].try_into().unwrap());
+            let start = u64::from_le_bytes(record[8..].try_into().unwrap());
+            if epoch == 0 || start == 0 {
+                continue;
+            }
+            match starts.iter_mut().find(|(held, _)| *held == epoch) {
+                Some((_, held_start)) => *held_start = (*held_start).min(start),
+                None => starts.push((epoch, start)),
+            }
+        }
+        starts
     }
 
     /// Get the persistence path
