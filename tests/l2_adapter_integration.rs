@@ -41,6 +41,7 @@ use tempfile::TempDir;
 
 use octo_sync::adapter::DatabaseSyncAdapter;
 use octo_sync::error::SyncError;
+use octo_sync::identity::SyncPeerId;
 use octo_sync::types::{MissionId, NodeId};
 
 use stoolap::api::Database;
@@ -1485,5 +1486,101 @@ fn l2_t24_the_identity_of_an_applied_position_survives_a_restart() {
     assert!(
         refused.to_string().contains("equivocated"),
         "the equivocation is still seen after the restart: {refused}"
+    );
+}
+
+// ── L2-T25: the entry from a peer that did not establish the writer ──────
+
+/// An entry from a peer that did **not** establish the writer is refused.
+///
+/// One writer has one number space, and the epoch that names it arrives from
+/// a peer. A peer that learned the epoch must not be able to install its own
+/// entries as that writer's facts: the reader's state would then depend on
+/// which peer spoke first, and two readers that received the same writer's
+/// entries from different peers would hold different states of that writer.
+///
+/// See RFC-0978 §The requirements, R19 and R24.
+#[test]
+fn l2_t25_an_entry_from_another_peer_is_refused() {
+    let (engine, _dir, _) = make_persistent_engine("the_reader");
+    let engine = Arc::new(engine);
+    {
+        let executor = Executor::new(Arc::clone(&engine));
+        executor
+            .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+            .expect("CREATE");
+    }
+    let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+
+    // The first peer delivers the writer's entries, and it establishes the
+    // writer.
+    adapter
+        .apply_wal_entry_from(
+            &SyncPeerId([1u8; 32]),
+            &seal(&replicated_insert(1, "theirs", 7, 1)),
+        )
+        .expect("the peer's entry applies");
+
+    // Another peer sends an entry under the same epoch.
+    let refused = adapter
+        .apply_wal_entry_from(
+            &SyncPeerId([2u8; 32]),
+            &seal(&replicated_insert(2, "somebody else's", 7, 2)),
+        )
+        .expect_err("the entry must be refused");
+    assert!(
+        refused.to_string().contains("another peer"),
+        "the refusal has a cause of its own: {refused}"
+    );
+
+    // The reader's state did not move: the entry was not applied.
+    assert_eq!(
+        engine.applied_writer_key(7),
+        1,
+        "the watermark did not move over a refused entry"
+    );
+}
+
+// ── L2-T26: the relay of the same entry is not a forgery ─────────────────
+
+/// A **relay** of the same writer's entries is not a forgery.
+///
+/// In a chain relay (A → B → C) the reader at C receives writer W's entries
+/// from B, but the epoch was established by A. A faithful relay carries the
+/// same content, and the reader's own record of the applied position says
+/// so — so the entry is allowed.
+///
+/// See RFC-0978 §The requirements, R19 and R24.
+#[test]
+fn l2_t26_a_relay_of_the_same_entry_is_allowed() {
+    let (engine, _dir, _) = make_persistent_engine("the_reader");
+    let engine = Arc::new(engine);
+    {
+        let executor = Executor::new(Arc::clone(&engine));
+        executor
+            .execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+            .expect("CREATE");
+    }
+    let (adapter, _, _) = make_adapter_shared(Arc::clone(&engine));
+
+    adapter
+        .apply_wal_entry_from(
+            &SyncPeerId([1u8; 32]),
+            &seal(&replicated_insert(1, "theirs", 7, 1)),
+        )
+        .expect("the peer's entry applies");
+
+    // The same entry, from another peer: a relay.
+    adapter
+        .apply_wal_entry_from(
+            &SyncPeerId([2u8; 32]),
+            &seal(&replicated_insert(1, "theirs", 7, 1)),
+        )
+        .expect("a relay of the same entry is not a forgery");
+
+    assert_eq!(
+        engine.applied_writer_key(7),
+        1,
+        "the reader still holds what it applied"
     );
 }

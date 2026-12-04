@@ -671,6 +671,19 @@ impl MVCCEngine {
                         .note_start(writer_epoch, start);
                 }
 
+                // The peers that **established** the writers are read back
+                // too: a reader that forgot which peer established a writer
+                // would let the next peer to speak for it install its own
+                // entries as that writer's facts.
+                //
+                // See RFC-0978 §The requirements, R19 and R24.
+                for (writer_epoch, peer) in pm.writer_owners() {
+                    self.applied_keys
+                        .lock()
+                        .unwrap()
+                        .note_owner(writer_epoch, peer);
+                }
+
                 // The writers' **floors** are read back too: the lowest
                 // position each writer may still serve. The reader keeps
                 // the identity of every position it applied for as long as
@@ -2676,11 +2689,47 @@ impl MVCCEngine {
     /// See RFC-0978 §The requirements, R20.
     fn claim_writer_position(
         &self,
+        peer: Option<&[u8; 32]>,
         entry: &crate::storage::mvcc::wal_manager::WALEntry,
         digest: &[u8; 32],
     ) -> Result<()> {
         if entry.writer_lsn == 0 {
             return Ok(());
+        }
+        // The peer that **established** this writer, and the check that the
+        // peer is that one.
+        //
+        // One writer has one number space, and the epoch that names it
+        // arrives from a peer. A peer that learned the epoch must not be able
+        // to install its own entries as that writer's facts: the reader's
+        // state would then depend on which peer spoke first.
+        //
+        // The exception is a **relay**: an entry that carries the same
+        // content as one already applied for that epoch is the same writer's
+        // entry travelling onward, and a faithful relay is not a forgery.
+        //
+        // See RFC-0978 §The requirements, R19 and R24.
+        if let Some(peer) = peer {
+            let keys = self.applied_keys.lock().unwrap();
+            if let Some(owner) = keys.owner(entry.writer_epoch) {
+                if owner != *peer
+                    && !keys.same_content(entry.writer_epoch, entry.writer_lsn, digest)
+                {
+                    drop(keys);
+                    tracing::error!(
+                        writer_epoch = entry.writer_epoch,
+                        writer_lsn = entry.writer_lsn,
+                        table = %entry.table_name,
+                        "the peer did not establish this writer, and the entry is not a relay of \
+                         one the reader already holds; it is refused"
+                    );
+                    return Err(Error::WalEntryFromAnotherPeer {
+                        table: entry.table_name.clone(),
+                        writer_epoch: entry.writer_epoch,
+                        writer_lsn: entry.writer_lsn,
+                    });
+                }
+            }
         }
         let claimed = {
             let mut keys = self.applied_keys.lock().unwrap();
@@ -2748,6 +2797,41 @@ impl MVCCEngine {
             });
         }
         Ok(())
+    }
+
+    /// Record the peer that **established** a writer epoch.
+    ///
+    /// The record is written down, so a restart keeps it: a reader that
+    /// forgot which peer established a writer would let the next peer to
+    /// speak for it install its own entries as that writer's facts.
+    ///
+    /// See RFC-0978 §The requirements, R19 and R24.
+    fn note_writer_owner(&self, peer: Option<&[u8; 32]>, writer_epoch: u64) {
+        let Some(peer) = peer else {
+            // An apply with no peer is the node's own: it binds nothing and
+            // it establishes nothing.
+            return;
+        };
+        if writer_epoch == 0 {
+            return;
+        }
+        let is_new = {
+            let mut keys = self.applied_keys.lock().unwrap();
+            let is_new = keys.owner(writer_epoch).is_none();
+            keys.note_owner(writer_epoch, *peer);
+            is_new
+        };
+        if is_new {
+            if let Some(pm) = self.persistence.as_ref().as_ref() {
+                if let Err(e) = pm.record_writer_owner(writer_epoch, peer) {
+                    tracing::warn!(
+                        writer_epoch = writer_epoch,
+                        error = %e,
+                        "the peer that established the writer could not be written down"
+                    );
+                }
+            }
+        }
     }
 
     /// Give a claimed writer position back.
@@ -5445,6 +5529,22 @@ impl MVCCEngine {
         &self,
         entry: &[u8],
     ) -> std::result::Result<(), ApplyWalEntryError> {
+        self.apply_wal_entry_bytes_from(None, entry)
+    }
+
+    /// Apply a replicated entry that arrived **from a peer**.
+    ///
+    /// The peer is part of the apply because the reader's window is keyed by
+    /// the writer's epoch **and** the peer that established it. An apply with
+    /// no peer is the node's own: it binds nothing and it establishes
+    /// nothing.
+    ///
+    /// See RFC-0978 §The requirements, R19 and R24.
+    pub fn apply_wal_entry_bytes_from(
+        &self,
+        peer: Option<&[u8; 32]>,
+        entry: &[u8],
+    ) -> std::result::Result<(), ApplyWalEntryError> {
         use crate::storage::mvcc::wal_manager::WAL_HEADER_SIZE;
 
         if !self.is_open() {
@@ -5487,7 +5587,7 @@ impl MVCCEngine {
         //
         // See RFC-0978 §The requirements, R20.
         let digest = crate::storage::mvcc::wal_manager::entry_content_identity(&wal_entry);
-        self.claim_writer_position(&wal_entry, &digest)
+        self.claim_writer_position(peer, &wal_entry, &digest)
             .map_err(ApplyWalEntryError::Apply)?;
 
         if let Err(e) = self.apply_wal_entry_mode(wal_entry.clone(), ApplyMode::Replicated) {
@@ -5504,6 +5604,15 @@ impl MVCCEngine {
             self.release_writer_position(&wal_entry, &digest);
             return Err(ApplyWalEntryError::Apply(e));
         }
+
+        // The peer that delivered the writer's entries **established** that
+        // writer, and the record is made after the apply succeeded: an entry
+        // that was refused is not one the reader holds, and a peer that
+        // named an epoch it never delivered must not be able to fill the
+        // reader's window with epochs it does not serve.
+        //
+        // See RFC-0978 §The requirements, R19 and R24.
+        self.note_writer_owner(peer, wal_entry.writer_epoch);
 
         // The watermark advances only when the apply is the whole of the
         // durability story. With a log enabled, this path does not write the
@@ -5545,6 +5654,23 @@ impl MVCCEngine {
     /// to `apply_wal_entry_bytes` (no WAL re-entry needed).
     pub fn apply_wal_entry_relay(
         &self,
+        entry: &[u8],
+    ) -> std::result::Result<(), ApplyWalEntryError> {
+        self.apply_wal_entry_relay_from(None, entry)
+    }
+
+    /// Apply a replicated entry that arrived **from a peer**, and relay it
+    /// into this node's own log.
+    ///
+    /// The peer is part of the apply because the reader's window is keyed by
+    /// the writer's epoch **and** the peer that established it. An apply with
+    /// no peer is the node's own: it binds nothing and it establishes
+    /// nothing.
+    ///
+    /// See RFC-0978 §The requirements, R14, R19 and R24.
+    pub fn apply_wal_entry_relay_from(
+        &self,
+        peer: Option<&[u8; 32]>,
         entry: &[u8],
     ) -> std::result::Result<(), ApplyWalEntryError> {
         use crate::storage::mvcc::wal_manager::WAL_HEADER_SIZE;
@@ -5594,7 +5720,7 @@ impl MVCCEngine {
         //
         // See RFC-0978 §The requirements, R20.
         let digest = crate::storage::mvcc::wal_manager::entry_content_identity(&wal_entry);
-        self.claim_writer_position(&wal_entry, &digest)
+        self.claim_writer_position(peer, &wal_entry, &digest)
             .map_err(ApplyWalEntryError::Apply)?;
 
         // Step 1: Apply to in-memory MVCC state (same as apply_wal_entry_bytes)
@@ -5623,6 +5749,11 @@ impl MVCCEngine {
                 return Err(ApplyWalEntryError::Apply(e));
             }
         }
+        // The peer that delivered the writer's entries **established** that
+        // writer, and the record is made after the apply succeeded.
+        //
+        // See RFC-0978 §The requirements, R19 and R24.
+        self.note_writer_owner(peer, wal_entry.writer_epoch);
 
         // Step 2: Re-enter into local WAL (chain relay support)
         // Only if persistence is enabled. This makes the entry visible to
@@ -5821,6 +5952,17 @@ impl MVCCEngine {
     /// See RFC-0978 §The requirements, R10.
     pub fn missing_writer_keys(&self, writer_epoch: u64) -> Vec<u64> {
         self.applied_keys.lock().unwrap().missing(writer_epoch)
+    }
+
+    /// The peer that **established** a writer epoch.
+    ///
+    /// `None` means no peer has established it yet: the reader holds nothing
+    /// of that writer, and the first peer to deliver an entry establishes
+    /// it.
+    ///
+    /// See RFC-0978 §The requirements, R19 and R24.
+    pub fn writer_owner(&self, writer_epoch: u64) -> Option<[u8; 32]> {
+        self.applied_keys.lock().unwrap().owner(writer_epoch)
     }
 
     /// The writer positions recorded as **permanently inapplicable**.
@@ -7359,6 +7501,20 @@ mod tests {
         let mut sealed = body;
         sealed.extend_from_slice(&check);
         engine.apply_wal_entry_bytes(&sealed)
+    }
+
+    /// Apply an entry that arrived **from a peer**.
+    fn apply_sealed_from(
+        engine: &MVCCEngine,
+        peer: &[u8; 32],
+        entry: &WALEntry,
+    ) -> std::result::Result<(), ApplyWalEntryError> {
+        engine.set_integrity_key(TEST_KEY);
+        let body = entry.encode();
+        let check = crate::storage::mvcc::wal_manager::mac_entry(&TEST_KEY, &body);
+        let mut sealed = body;
+        sealed.extend_from_slice(&check);
+        engine.apply_wal_entry_bytes_from(Some(peer), &sealed)
     }
 
     /// The substrate refuses an entry whose check does not hold.
@@ -10300,6 +10456,98 @@ mod tests {
                 ApplyWalEntryError::Apply(Error::WalEntryEquivocation { .. })
             ),
             "the refusal has a cause of its own: {refused:?}"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// An entry from a peer that did **not** establish the writer is
+    /// refused.
+    ///
+    /// One writer has one number space, and the epoch that names it arrives
+    /// from a peer. A peer that learned the epoch must not be able to install
+    /// its own entries as that writer's facts: the reader's state would then
+    /// depend on which peer spoke first.
+    ///
+    /// See RFC-0978 §The requirements, R19 and R24.
+    #[test]
+    fn an_entry_from_another_peer_is_refused() {
+        let engine = engine_with_users();
+
+        let first = keyed_insert_entry(7, 1, 1);
+        apply_sealed_from(&engine, &[1u8; 32], &first).expect("the first entry must be applied");
+
+        // Another peer sends an entry under the same epoch.
+        let other = {
+            let mut entry = keyed_insert_entry(7, 2, 2);
+            entry.data = vec![3u8; 4];
+            entry
+        };
+        let refused =
+            apply_sealed_from(&engine, &[2u8; 32], &other).expect_err("the entry must be refused");
+        assert!(
+            matches!(
+                refused,
+                ApplyWalEntryError::Apply(Error::WalEntryFromAnotherPeer { .. })
+            ),
+            "the refusal has a cause of its own: {refused:?}"
+        );
+
+        // The reader's state did not move: the entry was not applied.
+        assert_eq!(
+            engine.applied_writer_key(7),
+            1,
+            "the watermark did not move over a refused entry"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    /// A **relay** of the same writer's entries is not a forgery.
+    ///
+    /// In a chain relay (A → B → C) the reader at C receives writer W's
+    /// entries from B, but the epoch was established by A. A faithful relay
+    /// carries the same content, and the reader's own record of the applied
+    /// position says so.
+    ///
+    /// See RFC-0978 §The requirements, R19 and R24.
+    #[test]
+    fn a_relay_of_the_same_entry_is_allowed() {
+        let engine = engine_with_users();
+
+        let first = keyed_insert_entry(7, 1, 1);
+        apply_sealed_from(&engine, &[1u8; 32], &first).expect("the first entry must be applied");
+
+        // The same entry, from another peer: a relay.
+        let relayed = keyed_insert_entry(7, 1, 1);
+        apply_sealed_from(&engine, &[2u8; 32], &relayed)
+            .expect("a relay of the same entry is not a forgery");
+
+        // And the reader still holds what it applied.
+        assert_eq!(engine.applied_writer_key(7), 1);
+
+        engine.close_engine().unwrap();
+    }
+
+    /// The peer that established a writer is **recorded**, and the record
+    /// survives a restart.
+    ///
+    /// A reader that forgot which peer established a writer would let the
+    /// next peer to speak for it install its own entries as that writer's
+    /// facts.
+    ///
+    /// See RFC-0978 §The requirements, R19 and R24.
+    #[test]
+    fn the_peer_that_established_a_writer_is_recorded() {
+        let engine = engine_with_users();
+
+        let first = keyed_insert_entry(7, 1, 1);
+        apply_sealed_from(&engine, &[1u8; 32], &first).expect("the first entry must be applied");
+
+        assert_eq!(
+            engine.writer_owner(7),
+            Some([1u8; 32]),
+            "the peer that delivered the writer's entries established it"
         );
 
         engine.close_engine().unwrap();

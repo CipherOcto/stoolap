@@ -171,6 +171,21 @@ pub struct AppliedKeys {
     ///
     /// See RFC-0978 §The requirements, R20 and R26.
     entries: BTreeMap<u64, BTreeMap<u64, [u8; 32]>>,
+    /// The peer that **established** each writer epoch.
+    ///
+    /// One writer has one number space, and the epoch that names it arrives
+    /// from a peer. The peer that first delivered the writer's entries
+    /// established the epoch, and an entry for that epoch from another peer
+    /// is refused: a peer that learned the epoch must not be able to install
+    /// its own entries as that writer's facts, or the reader's state would
+    /// depend on which peer spoke first.
+    ///
+    /// The exception is a **relay**: an entry that carries the same content
+    /// as one already applied for that epoch is the same writer's entry
+    /// travelling onward, and a faithful relay is not a forgery.
+    ///
+    /// See RFC-0978 §The requirements, R19 and R24.
+    owners: BTreeMap<u64, [u8; 32]>,
     /// The **retention floor** of each writer epoch: the lowest position the
     /// writer may still serve.
     ///
@@ -1038,6 +1053,44 @@ impl AppliedKeys {
             // The identities below the floor are released.
             at.retain(|held, _| *held >= floor);
         }
+    }
+
+    /// The peer that **established** a writer epoch.
+    ///
+    /// `None` means no peer has established it yet: the reader holds nothing
+    /// of that writer, and the first peer to deliver an entry establishes
+    /// it.
+    ///
+    /// See RFC-0978 §The requirements, R24.
+    pub fn owner(&self, epoch: u64) -> Option<[u8; 32]> {
+        self.owners.get(&epoch).copied()
+    }
+
+    /// Record the peer that **established** a writer epoch.
+    ///
+    /// The first peer to deliver the writer's entries established it, and
+    /// the record is kept: a peer that established an epoch is the peer the
+    /// reader holds that writer from.
+    ///
+    /// See RFC-0978 §The requirements, R24.
+    pub fn note_owner(&mut self, epoch: u64, peer: [u8; 32]) {
+        if epoch == 0 {
+            return;
+        }
+        self.track_writer(epoch);
+        self.owners.entry(epoch).or_insert(peer);
+    }
+
+    /// Whether the entry at this position **carries the same content** as
+    /// the one the reader already applied there.
+    ///
+    /// This is what tells a **relay** from a forgery: a relay carries the
+    /// same entry onward, and a peer that sends something else under an
+    /// epoch it does not own is not relaying.
+    ///
+    /// See RFC-0978 §The requirements, R24.
+    pub fn same_content(&self, epoch: u64, lsn: u64, digest: &[u8; 32]) -> bool {
+        self.identity_retained(epoch, lsn) && !self.equivocated(epoch, lsn, digest)
     }
 
     /// Raise the **retention floor** of a writer epoch.

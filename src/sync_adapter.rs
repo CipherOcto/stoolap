@@ -368,6 +368,21 @@ fn map_apply_cause(cause: crate::core::Error) -> SyncError {
         // refused rather than applied, and the cause is a cause of its own.
         //
         // See RFC-0978 §The requirements, R26.
+        // The entry's epoch was established by another peer: the peer is
+        // not the one the reader bound the epoch to, and the binding is an
+        // authorization fact.
+        //
+        // See RFC-0978 §The requirements, R19 and R24.
+        Error::WalEntryFromAnotherPeer {
+            table,
+            writer_epoch,
+            writer_lsn: _,
+        } => SyncError::EntryFromAnotherPeer {
+            reason: format!(
+                "the entry for table '{table}' names writer epoch {writer_epoch}, which another \
+                 peer established, and the entry is not a relay of one this reader holds"
+            ),
+        },
         Error::WalEntryUnverifiable {
             table,
             writer_epoch,
@@ -808,6 +823,84 @@ impl DatabaseSyncAdapter for StoolapAdapter {
             .lock()
             .apply_wal_entry_relay(entry)
             .map_err(map_apply_error)
+    }
+
+    /// Apply a WAL entry that arrived **from a peer**.
+    ///
+    /// The peer is part of the apply because the reader's window is keyed by
+    /// the writer's epoch **and** the peer that established it: an entry for
+    /// an epoch another peer established is refused, unless it carries the
+    /// same content as one already applied for that epoch — which is a relay
+    /// of the same writer's entries.
+    ///
+    /// See RFC-0978 §The requirements, R19 and R24.
+    fn apply_wal_entry_from(
+        &self,
+        peer: &octo_sync::identity::SyncPeerId,
+        entry: &[u8],
+    ) -> Result<(), SyncError> {
+        // The entry's integrity check is verified **before** it is applied,
+        // exactly as the peer-less path does.
+        //
+        // See RFC-0978 §The requirements, R15.
+        self.verify_entry(entry)?;
+
+        // The sealed entry is handed on, and the substrate verifies the
+        // check itself: the adapter's verification above is the adapter's
+        // own, and the substrate's does not depend on there being an adapter.
+        //
+        // See RFC-0978 §The requirements, R15 and R25.
+        self.engine
+            .lock()
+            .apply_wal_entry_relay_from(Some(&peer.0), entry)
+            .map_err(map_apply_error)
+    }
+
+    /// Apply a **batch** of WAL entries that arrived **from a peer**.
+    ///
+    /// It is the batch's counterpart of `apply_wal_entry_from`, and the peer
+    /// is handed to the substrate with every entry.
+    ///
+    /// See RFC-0978 §The requirements, R11 and R24.
+    fn apply_wal_entries_from(
+        &self,
+        peer: &octo_sync::identity::SyncPeerId,
+        entries: &[Vec<u8>],
+    ) -> Result<BatchApplyOutcome, BatchApplyFailure> {
+        let engine = self.engine.lock();
+        let mut applied = 0u32;
+        for (index, entry) in entries.iter().enumerate() {
+            // Every entry is verified before it is applied, exactly as the
+            // single-entry path does.
+            //
+            // See RFC-0978 §The requirements, R15.
+            match self.verify_entry(entry) {
+                Ok(_) => {}
+                Err(error) => {
+                    return Err(BatchApplyFailure {
+                        applied,
+                        failed_at: index as u32,
+                        error,
+                    });
+                }
+            }
+            // The sealed entry is handed on, and the substrate verifies the
+            // check itself.
+            //
+            // See RFC-0978 §The requirements, R15 and R25.
+            if let Err(error) = engine.apply_wal_entry_relay_from(Some(&peer.0), entry) {
+                // The prefix ends here. The entries after this one are not
+                // applied, and the reader holds exactly what was applied
+                // before the failure.
+                return Err(BatchApplyFailure {
+                    applied,
+                    failed_at: index as u32,
+                    error: map_apply_error(error),
+                });
+            }
+            applied += 1;
+        }
+        Ok(BatchApplyOutcome { applied })
     }
 
     /// Set the key the entries are authenticated with.

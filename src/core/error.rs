@@ -314,6 +314,28 @@ pub enum Error {
         writer_lsn: u64,
     },
 
+    /// The entry's writer epoch was established by **another peer**.
+    ///
+    /// One writer has one number space, and the peer that first delivered its
+    /// entries established it. A peer that learned the epoch must not be able
+    /// to install its own entries as that writer's facts: the reader's state
+    /// would then depend on which peer spoke first.
+    ///
+    /// The exception is a **relay**: an entry that carries the same content
+    /// as one already applied for that epoch is the same writer's entry
+    /// travelling onward, and a faithful relay is not a forgery.
+    ///
+    /// See RFC-0978 §The requirements, R19 and R24.
+    #[error(
+        "replicated entry for table '{table}' names writer epoch {writer_epoch}, which another \
+         peer established"
+    )]
+    WalEntryFromAnotherPeer {
+        table: String,
+        writer_epoch: u64,
+        writer_lsn: u64,
+    },
+
     /// The entry's ordering key is at or below the reader's watermark.
     #[error(
         "replicated entry ordering key {actual} is not above the applied watermark {expected}"

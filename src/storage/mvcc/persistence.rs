@@ -738,6 +738,76 @@ impl PersistenceManager {
         starts
     }
 
+    /// The file the **owners** of the writers are kept in.
+    ///
+    /// The peer that first delivered a writer's entries established that
+    /// writer, and the reader holds that writer from that peer. A restart
+    /// must not forget it: a reader that forgot which peer established a
+    /// writer would let the next peer to speak for it install its own entries
+    /// as that writer's facts.
+    ///
+    /// See RFC-0978 §The requirements, R19 and R24.
+    fn writer_owners_path(&self) -> PathBuf {
+        self.path.join("writer_owners.bin")
+    }
+
+    /// Record the peer that **established** a writer epoch.
+    ///
+    /// The record is a pair: the writer's epoch and the peer that
+    /// established it.
+    ///
+    /// See RFC-0978 §The requirements, R24.
+    pub fn record_writer_owner(&self, writer_epoch: u64, peer: &[u8; 32]) -> Result<()> {
+        if !self.is_enabled() || writer_epoch == 0 {
+            return Ok(());
+        }
+        let path = self.writer_owners_path();
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| Error::internal(format!("failed to open the writer owners file: {e}")))?;
+        let mut record = [0u8; 40];
+        record[..8].copy_from_slice(&writer_epoch.to_le_bytes());
+        record[8..].copy_from_slice(peer);
+        file.write_all(&record)
+            .map_err(|e| Error::internal(format!("failed to write the writer owners file: {e}")))?;
+        Ok(())
+    }
+
+    /// The peers that **established** the writers.
+    ///
+    /// The first record for an epoch is the one that counts: the first peer
+    /// to deliver a writer's entries established it.
+    ///
+    /// See RFC-0978 §The requirements, R24.
+    pub fn writer_owners(&self) -> Vec<(u64, [u8; 32])> {
+        if !self.is_enabled() {
+            return Vec::new();
+        }
+        let path = self.writer_owners_path();
+        let Ok(bytes) = fs::read(&path) else {
+            return Vec::new();
+        };
+        let mut owners: Vec<(u64, [u8; 32])> = Vec::new();
+        // The file holds fixed-size records, and it is read a record at a
+        // time: a truncated tail is a crash mid-write, and it is ignored.
+        let mut offset = 0;
+        while offset + 40 <= bytes.len() {
+            let epoch = u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap());
+            let mut peer = [0u8; 32];
+            peer.copy_from_slice(&bytes[offset + 8..offset + 40]);
+            offset += 40;
+            if epoch == 0 {
+                continue;
+            }
+            if !owners.iter().any(|(held, _)| *held == epoch) {
+                owners.push((epoch, peer));
+            }
+        }
+        owners
+    }
+
     /// The **floors** the writers published for their runs: the lowest
     /// position each writer may still serve.
     ///
