@@ -6034,6 +6034,35 @@ impl MVCCEngine {
         self.applied_keys.lock().unwrap().held_state(writer_epoch)
     }
 
+    /// Whether the reader's hold of a writer is **unbroken**, asked alone.
+    ///
+    /// `held_writer_state` answers two things in one flag: whether the hold is
+    /// contiguous, and whether the run's **opening was attested**. The second
+    /// is not a statement about the reader's own state, so a caller that read
+    /// `holds_state` as a torn-state signal would degrade a reader whose hold
+    /// is in fact unbroken. This asks only the first question.
+    ///
+    /// `None` means the reader holds nothing of that writer at all — the same
+    /// statement `held_writer_state` makes with `None`, and a different one
+    /// from holding a torn cut of it. `Some(false)` means the hold is **torn**:
+    /// a cut below a hole plus a fragment above it.
+    ///
+    /// The node's own writer is answered the way `held_writer_state` answers
+    /// it: the node holds its own writer's entries by writing them.
+    ///
+    /// See RFC-0978 §The requirements, R10 and R17, and RFC-0862's
+    /// `held_writer_is_contiguous`.
+    pub fn held_writer_is_contiguous(&self, writer_epoch: u64) -> Option<bool> {
+        if writer_epoch != 0 && writer_epoch == self.own_writer_epoch() {
+            return Some(true);
+        }
+        let keys = self.applied_keys.lock().unwrap();
+        // No base means no run: the reader holds nothing of this writer, which
+        // is not the same statement as holding an unbroken nothing.
+        keys.base(writer_epoch)?;
+        Some(keys.is_contiguous(writer_epoch))
+    }
+
     /// Return the current WAL LSN (highest committed LSN).
     /// Returns 0 if persistence is disabled (in-memory only).
     /// This is the public API for `DatabaseSyncAdapter::current_lsn`.
@@ -9133,6 +9162,69 @@ mod tests {
             state.holds_state,
             "a reader whose run is unbroken does hold the state"
         );
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn contiguity_is_asked_on_its_own() {
+        // `held_writer_state` folds contiguity together with whether the run's
+        // opening was attested. The second is not a statement about the
+        // reader's own state, so this accessor asks the first question alone:
+        // a caller must be able to tell a **torn** hold from a hold that is
+        // merely unattested at its opening.
+        //
+        // See RFC-0978 §The requirements, R10 and R17.
+        let engine = engine_with_users();
+
+        // A writer the reader has never seen: nothing held at all, which is
+        // not the same statement as holding an unbroken nothing.
+        assert_eq!(engine.held_writer_is_contiguous(9), None);
+
+        let first = keyed_insert_entry(7, 1, 1);
+        apply_sealed(&engine, &first).expect("the first entry must be applied");
+        assert_eq!(
+            engine.held_writer_is_contiguous(7),
+            Some(true),
+            "a run with no hole in it is unbroken"
+        );
+
+        // The writer's second entry never arrives; the third does. The hold is
+        // now a cut below a hole plus a fragment above it.
+        let third = keyed_insert_entry(7, 3, 3);
+        apply_sealed(&engine, &third).expect("the third entry must be applied");
+        assert_eq!(
+            engine.held_writer_is_contiguous(7),
+            Some(false),
+            "a hole above the cut tears the hold"
+        );
+
+        // Filling the hole mends it, and nothing else about the run changed.
+        let second = keyed_insert_entry(7, 2, 2);
+        apply_sealed(&engine, &second).expect("the second entry must be applied");
+        assert_eq!(
+            engine.held_writer_is_contiguous(7),
+            Some(true),
+            "a torn hold is a bounded defect: fill the hole and it is gone"
+        );
+
+        engine.close_engine().unwrap();
+    }
+
+    #[test]
+    fn the_own_writers_hold_is_unbroken() {
+        // The node holds its own writer's entries by writing them, so there is
+        // no hole for a peer to induce and no opening to attest.
+        let tmp = tempfile::TempDir::new().expect("create temp dir");
+        let db_path = tmp.path().join("own_contiguity.db");
+        let config =
+            crate::storage::config::Config::with_path(db_path.to_string_lossy().into_owned());
+        let engine = MVCCEngine::new(config);
+        engine.open_engine().unwrap();
+
+        let own_epoch = engine.own_writer_epoch();
+        assert_ne!(own_epoch, 0, "a writer's epoch is never zero");
+        assert_eq!(engine.held_writer_is_contiguous(own_epoch), Some(true));
 
         engine.close_engine().unwrap();
     }

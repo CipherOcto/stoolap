@@ -790,6 +790,22 @@ impl DatabaseSyncAdapter for StoolapAdapter {
             }))
     }
 
+    fn held_writer_is_contiguous(
+        &self,
+        writer_epoch: WriterEpoch,
+    ) -> Result<Option<bool>, SyncError> {
+        // Contiguity asked **alone**. `held_writer_state` folds it together
+        // with whether the run's opening was attested, and the second is not a
+        // statement about the reader's own state — so a caller reading that
+        // flag as a torn signal would degrade a reader whose hold is unbroken.
+        //
+        // `Ok(None)` is the reader holding nothing of that writer, which is not
+        // the same statement as holding an unbroken nothing.
+        //
+        // See RFC-0862 §The requirements and RFC-0978 R10, R17.
+        Ok(self.engine.lock().held_writer_is_contiguous(writer_epoch))
+    }
+
     fn apply_wal_entry(&self, entry: &[u8]) -> Result<(), SyncError> {
         // The entry's integrity check is verified **before** the entry is
         // applied, and the entry that is applied is the entry without the
@@ -1396,6 +1412,52 @@ mod tests {
         assert!(
             state.holds_state,
             "a reader whose run is unbroken does hold the state"
+        );
+    }
+
+    #[test]
+    fn contiguity_is_asked_on_its_own() {
+        // The trait's contiguity read, as the gate's freshness source asks it:
+        // one question, not two. `holds_state` answers contiguity **and**
+        // whether the run's opening was attested, so a caller that read it as
+        // a torn signal would degrade a reader whose hold is unbroken.
+        //
+        // See RFC-0862 §The requirements and RFC-0978 R10, R17.
+        let engine = Arc::new(engine_with_users());
+        let adapter = adapter_with_key(Arc::clone(&engine));
+
+        assert_eq!(
+            adapter.held_writer_is_contiguous(9).unwrap(),
+            None,
+            "a writer the reader has never seen is held not at all"
+        );
+
+        adapter
+            .apply_wal_entry(&keyed_insert(7, 1, 1))
+            .expect("the first entry must be applied");
+        assert_eq!(
+            adapter.held_writer_is_contiguous(7).unwrap(),
+            Some(true),
+            "a run with no hole in it is unbroken"
+        );
+
+        // The writer's second entry never arrives; the third does.
+        adapter
+            .apply_wal_entry(&keyed_insert(7, 3, 3))
+            .expect("the third entry must be applied");
+        assert_eq!(
+            adapter.held_writer_is_contiguous(7).unwrap(),
+            Some(false),
+            "a hole above the cut tears the hold"
+        );
+
+        adapter
+            .apply_wal_entry(&keyed_insert(7, 2, 2))
+            .expect("the second entry must be applied");
+        assert_eq!(
+            adapter.held_writer_is_contiguous(7).unwrap(),
+            Some(true),
+            "a torn hold is a bounded defect: fill the hole and it is gone"
         );
     }
 
