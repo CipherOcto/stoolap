@@ -269,3 +269,53 @@ fn as_dqa_accepts_canonical_payload() {
     assert_eq!(decoded.value, -1, "BE-decoded value must be -1");
     assert_eq!(decoded.scale, 2, "scale byte must be at index 9");
 }
+
+/// Regression: `ALTER TABLE ... MODIFY COLUMN ... DQA(12)` must survive WAL
+/// replay. The ModifyColumn WAL parser previously omitted the column-name
+/// advance, so every replayed MODIFY failed with "invalid data type byte" and
+/// the reopened schema kept its old type. A file-backed DQA column would then
+/// accept writes as INTEGER instead of Quant.
+#[test]
+fn modify_column_to_dqa_survives_wal_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!("file://{}", dir.path().display());
+
+    {
+        let db = Database::open(&dsn).unwrap();
+        db.execute(
+            "CREATE TABLE modify_dqa (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL)",
+            (),
+        )
+        .unwrap();
+        db.execute("INSERT INTO modify_dqa (id, amount) VALUES (1, 42)", ())
+            .unwrap();
+        db.execute(
+            "ALTER TABLE modify_dqa MODIFY COLUMN amount DQA(12) NOT NULL",
+            (),
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE modify_dqa SET amount = CAST(amount AS DQA) WHERE typeof(amount) = 'INTEGER'",
+            (),
+        )
+        .unwrap();
+    }
+
+    let db = Database::open(&dsn).unwrap();
+    let written = Dqa::new(900_000, 0).unwrap();
+    db.execute(
+        "INSERT INTO modify_dqa (id, amount) VALUES (2, $1)",
+        params![written],
+    )
+    .unwrap();
+
+    let rows = db
+        .query("SELECT id, amount FROM modify_dqa ORDER BY id", ())
+        .unwrap();
+    let mut values = Vec::new();
+    for row in rows {
+        let row = row.unwrap();
+        values.push(row.get::<Dqa>(1).unwrap());
+    }
+    assert_eq!(values, vec![Dqa::new(42, 0).unwrap(), written]);
+}

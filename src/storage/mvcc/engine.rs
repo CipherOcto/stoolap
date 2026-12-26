@@ -3459,6 +3459,7 @@ impl MVCCEngine {
                 }
                 let column_name = String::from_utf8(data[pos..pos + col_name_len].to_vec())
                     .map_err(|e| Error::internal(format!("invalid column name: {}", e)))?;
+                pos += col_name_len;
 
                 // Read data type (1 byte, + 2 bytes dimension for Vector)
                 if pos >= data.len() {
